@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Track collection and delivery of items prefilled in schematic containers, separately from construction blocks.
+- Preview container contents in the editor and keep their collection state when undoing schematic replacements.
 - Full Russian README, configuration, architecture, developer and contributor guides.
 - RU / EN navigation and Russian documentation covers.
 

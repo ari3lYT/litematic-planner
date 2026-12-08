@@ -121,6 +121,8 @@ function saveFilters() {
   );
 }
 function stackSize(id) {
+  const item = state.data && [...state.data.materials, ...(state.data.prefill_materials || [])].find(m => m.block_id === id);
+  if (item?.stack_size) return item.stack_size;
   const n = id.split(":").pop();
   return /(?:shulker_box|_bed)$/.test(n)
     ? 1
@@ -158,7 +160,7 @@ function icon(id) {
   return "./icon/" + encodeURIComponent(id.split(":").pop());
 }
 function totals() {
-  return state.data.materials.reduce(
+  return (state.tab === "containers" ? state.data.prefill_materials || [] : state.data.materials).reduce(
     (t, m) => ({
       required: t.required + m.required,
       delivered: t.delivered + Math.min(m.required, m.delivered),
@@ -168,8 +170,9 @@ function totals() {
   );
 }
 function shareUrl(id = state.id, key = state.key) {
-  const u = new URL("./", location.href);
-  u.hash = new URLSearchParams({ p: id, k: key });
+  const code = state.data?.project?.short_code || id;
+  const u = new URL("/l/" + encodeURIComponent(code), location.origin);
+  u.hash = new URLSearchParams({ k: key });
   return u.href;
 }
 function recent() {
@@ -292,7 +295,10 @@ async function create(e) {
     form.set("file", file, file.name);
     const r = await api("projects", form);
     collectionSources.set(r.project_id, {file, title: collectionDraft.title, origin: collectionDraft.origin || transferFileId(file)});
-    location.hash = new URLSearchParams({ p: r.project_id, k: r.share_key });
+    const u = new URL("/l/" + encodeURIComponent(r.short_code), location.origin);
+    u.hash = new URLSearchParams({ k: r.share_key, mode: "editor" });
+    history.pushState(null, "", u.href);
+    route();
   } catch (err) {
     $("#create-error").textContent = err.message;
     $("#create-btn").disabled = false;
@@ -310,7 +316,8 @@ async function route() {
   clearInterval(timer);
   if (dialog.open) closeDialog();
   const params = new URLSearchParams(location.hash.slice(1)),
-    id = params.get("p"),
+    pathId = location.pathname.match(/^\/l\/([\w-]{1,16})\/?$/i)?.[1],
+    id = params.get("p") || pathId,
     key = params.get("k");
   if (!id && !key && location.hash === "#editor") return standaloneEditor();
   if (!id && !key) return home();
@@ -318,7 +325,7 @@ async function route() {
     !id ||
     !key ||
     !/^[\w-]{1,16}$/.test(id) ||
-    !/^[\w-]{30,128}$/.test(key)
+    !/^[\w-]{20,128}$/.test(key)
   ) {
     home();
     toast("Ссылка неполная. Попросите команду скопировать её целиком.");
@@ -335,6 +342,9 @@ async function route() {
     const data = await api("state?project=" + encodeURIComponent(id));
     if (version !== requestVersion) return;
     state.data = data;
+    state.id = data.project.id;
+    state.tab = params.get("mode") === "editor" ? "editor" : "materials";
+    state.session = read(sessionKey(), null);
     lastData = JSON.stringify(data);
     remember();
     renderProject();
@@ -367,7 +377,10 @@ async function poll(force = false) {
     if (force || serialized !== lastData) {
       lastData = serialized;
       remember();
-      if (
+      if (!projectChanged && state.tab === 'containers' && $('#prefill-guide')) {
+        renderContainers();
+        syncNavigation();
+      } else if (
         !projectChanged &&
         prefs.view === "chests" &&
         state.tab === "materials" &&
@@ -390,7 +403,14 @@ function renderProject() {
   document.body.classList.add("in-project");
   const p = state.data.project;
   document.title = p.title + " · Склад";
-  main.innerHTML = `<header class="page-head"><div><a class="back-link" data-home-mode="collection" href="./">${uiIcon("arrow-left")} Мои сборы</a><h1>${esc(p.title)}</h1><div class="project-meta"><span>${esc(p.filename)}</span><span>${fmt(state.data.materials.length)} материалов</span><span class="sync" id="sync"><i class="sync-dot"></i> Синхронизировано</span></div></div><div class="actions"><button class="btn primary" data-do="quick-collect">${uiIcon("plus")} Сдать ресурсы</button><button class="btn icon-button" data-do="share" aria-label="Пригласить команду" title="Пригласить команду">${uiIcon("link")}</button><button class="btn icon-button" data-do="project-menu" aria-label="Действия со сбором" title="Действия со сбором">${uiIcon("sliders-horizontal")}</button></div></header><div class="project-layout">${projectNav()}<div class="project-body">${p.notes ? `<p class="note">${esc(p.notes)}</p>` : ""}${projectOverview()}<div class="workspace"><section class="panel material-panel"><div id="tab-content" role="tabpanel" aria-labelledby="tab-${currentSection()}"></div></section></div></div></div>`;
+  const editorMode = state.tab === "editor";
+  const collectionContent = editorMode
+    ? `<div class="editor-project-content"><div id="tab-content" role="tabpanel" aria-label="Редактор схемы"></div></div>`
+    : `<div class="project-layout">${projectNav()}<div class="project-body">${p.notes ? `<p class="note">${esc(p.notes)}</p>` : ""}${projectOverview()}<div class="workspace"><section class="panel material-panel"><div id="tab-content" role="tabpanel" aria-labelledby="tab-${currentSection()}"></div></section></div></div></div>`;
+  const closedNotice = p.is_closed
+    ? '<div class="notice" role="status">Сбор закрыт. Доступен только просмотр: нельзя сдавать ресурсы, брать задачи и менять список или склад.</div>'
+    : "";
+  main.innerHTML = `${homeTools(editorMode ? "editor" : "collection")}<header class="page-head"><div><a class="back-link" data-home-mode="collection" href="./">${uiIcon("arrow-left")} Мои сборы</a><h1>${esc(p.title)}</h1><div class="project-meta"><span>${esc(p.filename)}</span><span>${fmt(state.data.materials.length)} материалов</span><span class="sync" id="sync"><i class="sync-dot"></i> Синхронизировано</span></div></div><div class="actions">${editorMode ? "" : `<button class="btn primary" data-do="quick-collect" ${p.is_closed ? "disabled" : ""}>${uiIcon("plus")} Сдать ресурсы</button>`}<button class="btn icon-button" data-do="share" aria-label="Пригласить команду" title="Пригласить команду">${uiIcon("link")}</button><button class="btn icon-button" data-do="project-menu" aria-label="Действия со сбором" title="Действия со сбором">${uiIcon("sliders-horizontal")}</button></div></header>${closedNotice}${collectionContent}`;
   renderTab();
 }
 function teamHtml() {
@@ -408,7 +428,8 @@ function renderTab() {
   disposeEditor();
   if (state.tab !== "materials") chestDispose();
   if (state.tab === "materials") renderMaterials();
-  else if (state.tab === "editor") renderEditor();
+  else if (state.tab === "editor") { renderEditor(); loadProjectSchematic(); }
+  else if (state.tab === "containers") renderContainers();
   else if (state.tab === "mine") renderMine();
   else
     $("#tab-content").innerHTML =
@@ -497,10 +518,24 @@ function assignmentLabel(m) {
     " в работе ↗"
   );
 }
+function allCollectionMaterials() {
+  return [...state.data.materials, ...(state.data.prefill_materials || [])];
+}
+function collectionItemLabel(item) {
+  const variants = (state.data.prefill_materials || []).filter(m => m.block_id === item.block_id);
+  const index = variants.findIndex(m => m.id === (item.material_id || item.id));
+  return item.label + (item.scope === "prefill" && variants.length > 1 && index >= 0 ? ` · вариант ${index + 1}` : "");
+}
+function collectionItemDetails(item) {
+  if (item.scope !== "prefill") return "";
+  let data = {};
+  try { data = JSON.parse(item.item_data || "{}"); } catch {}
+  return Object.keys(data || {}).length ? `<details class="container-item-nbt"><summary>Данные предмета</summary><pre>${esc(JSON.stringify(data, null, 2))}</pre></details>` : "";
+}
 function materialRow(m) {
   const available = Math.max(0, m.required - m.delivered - m.reserved),
     done = m.delivered >= m.required;
-  return `<article class="material-row ${done ? "done" : ""}"><div class="ident"><div class="item"><img src="${icon(m.block_id)}" alt="" loading="lazy" width="32" height="32"></div><div><div class="material-name">${esc(m.label)}</div>${m.reserved ? `<button class="assignment-link" data-action="assignments" data-id="${m.id}" aria-label="Задачи команды: ${esc(m.label)}">${esc(assignmentLabel(m))}</button>` : `<small>${done ? "✓ Собрано" : "Никто ещё не взял"}</small>`}<div class="mini-bar" aria-hidden="true"><i style="width:${Math.min(100, (m.delivered / m.required) * 100)}%"></i></div></div></div><div class="material-number"><span class="mobile-label">Нужно</span><b>${fmt(m.required)}</b><small>${pack(m.required, m.block_id)}</small></div><div class="material-number"><span class="mobile-label">Осталось</span><b>${fmt(Math.max(0, m.required - m.delivered))}</b><small>${pack(m.required - m.delivered, m.block_id)}</small></div>${done ? '<div class="done-label">✓ Готово</div>' : `<div class="row-actions"><button class="btn small" data-action="reserve" data-id="${m.id}" ${!available ? "disabled" : ""} aria-label="Взять: ${esc(m.label)}">Взять</button><button class="btn small primary" data-action="collect" data-id="${m.id}" ${!available ? "disabled" : ""} aria-label="Сдать: ${esc(m.label)}">Сдать</button></div>`}</article>`;
+  return `<article class="material-row ${done ? "done" : ""}"><div class="ident"><div class="item"><img src="${icon(m.block_id)}" alt="" loading="lazy" width="32" height="32"></div><div><div class="material-name">${esc(collectionItemLabel(m))}</div>${m.scope === "prefill" ? `<small>Собрано: ${fmt(m.delivered)}</small>${collectionItemDetails(m)}<button class="assignment-link" data-guide-material-id="${m.id}">Куда загрузить на схеме</button>` : ""}${m.reserved ? `<button class="assignment-link" data-action="assignments" data-id="${m.id}" aria-label="Задачи команды: ${esc(collectionItemLabel(m))}">${esc(assignmentLabel(m))}</button>` : `<small>${done ? "✓ Собрано" : "Никто ещё не взял"}</small>`}<div class="mini-bar" aria-hidden="true"><i style="width:${Math.min(100, (m.delivered / m.required) * 100)}%"></i></div></div></div><div class="material-number"><span class="mobile-label">Нужно</span><b>${fmt(m.required)}</b><small>${pack(m.required, m.block_id)}</small></div><div class="material-number"><span class="mobile-label">Осталось</span><b>${fmt(Math.max(0, m.required - m.delivered))}</b><small>${pack(m.required - m.delivered, m.block_id)}</small></div>${done ? '<div class="done-label">✓ Готово</div>' : `<div class="row-actions"><button class="btn small" data-action="reserve" data-id="${m.id}" ${!available || state.data.project.is_closed ? "disabled" : ""} aria-label="Взять: ${esc(collectionItemLabel(m))}">Взять</button><button class="btn small primary" data-action="collect" data-id="${m.id}" ${!available || state.data.project.is_closed ? "disabled" : ""} aria-label="Сдать: ${esc(collectionItemLabel(m))}">Сдать</button></div>`}</article>`;
 }
 function renderMine() {
   const list = state.session
@@ -511,7 +546,7 @@ function renderMine() {
       )
     : [];
   $("#tab-content").innerHTML =
-    `<div class="section-heading"><div><span class="eyebrow">Личный план</span><h2>Мои задачи</h2><p>Сдавайте по частям, когда ресурсы готовы.</p></div><button class="btn small" data-section="materials">${uiIcon("plus")} Взять ещё</button></div>${list.map((r) => `<article class="task"><div class="ident"><div class="item"><img src="${icon(r.block_id)}" alt="" width="32" height="32"></div><div><div class="material-name">${esc(r.label)}</div><small>Осталось ${fmt(r.quantity - r.delivered)} · ${pack(r.quantity - r.delivered, r.block_id)}</small><small>${fmt(r.delivered)} из ${fmt(r.quantity)} сдано</small></div></div><div class="row-actions"><button class="btn small" data-action="cancel" data-id="${esc(r.id)}">Освободить</button><button class="btn small primary" data-action="deliver" data-id="${esc(r.id)}">Сдать</button></div></article>`).join("") || '<div class="empty"><h2>У вас пока нет задач</h2><p>Нажмите «Взять» рядом с материалом — команда увидит, что вы его собираете.</p><button class="btn" data-tab="materials">Выбрать материалы</button></div>'}`;
+    `<div class="section-heading"><div><span class="eyebrow">Личный план</span><h2>Мои задачи</h2><p>Сдавайте по частям, когда ресурсы готовы.</p></div><button class="btn small" data-section="materials">${uiIcon("plus")} Взять ещё</button></div>${list.map((r) => `<article class="task"><div class="ident"><div class="item"><img src="${icon(r.block_id)}" alt="" width="32" height="32"></div><div><div class="material-name">${esc(collectionItemLabel(r))}</div>${r.scope === "prefill" ? `<small>Для предзаполнения контейнеров</small>${collectionItemDetails(r)}` : ""}<small>Осталось ${fmt(r.quantity - r.delivered)} · ${pack(r.quantity - r.delivered, r.block_id)}</small><small>${fmt(r.delivered)} из ${fmt(r.quantity)} сдано</small></div></div><div class="row-actions"><button class="btn small" data-action="cancel" data-id="${esc(r.id)}">Освободить</button><button class="btn small primary" data-action="deliver" data-id="${esc(r.id)}">Сдать</button></div></article>`).join("") || '<div class="empty"><h2>У вас пока нет задач</h2><p>Нажмите «Взять» рядом с материалом — команда увидит, что вы его собираете.</p><button class="btn" data-tab="materials">Выбрать материалы</button></div>'}`;
 }
 async function ensureSession() {
   if (state.session) return;
@@ -530,23 +565,24 @@ function auth() {
   };
 }
 function assignments(id) {
-  const m = state.data.materials.find((x) => x.id === Number(id));
+  const m = allCollectionMaterials().find((x) => x.id === Number(id));
   const rows = state.data.reservations.filter(
     (r) => r.material_id === Number(id) && r.status === "active",
   );
   if (!m) return;
   showDialog(
     "Задачи команды",
-    `<p>${esc(m.label)}</p><div class="notice" style="margin-top:18px">По секретной ссылке можно помочь закрыть задачу другого участника. Сдача будет учтена в его вкладе.</div>${rows.map((r) => `<article class="task" style="padding:18px 0"><div><b>${esc(r.nickname)}</b><small style="display:block">Осталось ${quantityText(r.quantity - r.delivered, r.block_id)}</small></div><div class="row-actions"><button class="btn small" data-action="cancel" data-id="${esc(r.id)}">Освободить</button><button class="btn small primary" data-action="deliver" data-id="${esc(r.id)}">Сдать</button></div></article>`).join("")}<div class="dialog-actions"><button class="btn" data-do="close">Закрыть</button></div>`,
+    `<p>${esc(collectionItemLabel(m))}${m.scope === "prefill" ? " · предзаполнение" : ""}</p>${collectionItemDetails(m)}<div class="notice" style="margin-top:18px">По секретной ссылке можно помочь закрыть задачу другого участника. Сдача будет учтена в его вкладе.</div>${rows.map((r) => `<article class="task" style="padding:18px 0"><div><b>${esc(r.nickname)}</b><small style="display:block">Осталось ${quantityText(r.quantity - r.delivered, r.block_id)}</small></div><div class="row-actions"><button class="btn small" data-action="cancel" data-id="${esc(r.id)}">Освободить</button><button class="btn small primary" data-action="deliver" data-id="${esc(r.id)}">Сдать</button></div></article>`).join("")}<div class="dialog-actions"><button class="btn" data-do="close">Закрыть</button></div>`,
   );
 }
 function action(kind, id) {
+  if (state.data.project.is_closed) return toast("Сбор закрыт и доступен только для просмотра.");
   if (kind === "replace") return replacements(Number(id));
   if (kind === "assignments") return assignments(id);
   const item =
     kind === "deliver" || kind === "cancel"
       ? state.data.reservations.find((x) => x.id === id)
-      : state.data.materials.find((x) => x.id === Number(id));
+      : allCollectionMaterials().find((x) => x.id === Number(id));
   if (!item) return;
   const max =
     kind === "deliver" || kind === "cancel"
@@ -562,14 +598,14 @@ function action(kind, id) {
   if (kind === "cancel") {
     showDialog(
       label,
-      `<p>${esc(item.label)}${item.participant_id !== state.session?.participant_id ? " · резерв " + esc(item.nickname) : ""} · ${fmt(max)} останется доступно команде. Уже сданные ресурсы сохранятся.</p><form class="form" id="cancel-form"><div class="dialog-actions"><button class="btn" type="button" data-do="close">Назад</button><button class="btn primary" type="submit">Освободить</button></div></form>`,
+      `<p>${esc(collectionItemLabel(item))}${item.scope === "prefill" ? " · предзаполнение" : ""}${item.participant_id !== state.session?.participant_id ? " · резерв " + esc(item.nickname) : ""} · ${fmt(max)} останется доступно команде. Уже сданные ресурсы сохранятся.</p><form class="form" id="cancel-form"><div class="dialog-actions"><button class="btn" type="button" data-do="close">Назад</button><button class="btn primary" type="submit">Освободить</button></div></form>`,
     );
     activeAction = { kind, id, item, max };
     return;
   }
   showDialog(
     label,
-    `<p>${esc(item.label)}${kind === "deliver" && item.participant_id !== state.session?.participant_id ? " · за " + esc(item.nickname) : ""}</p><form id="quantity-form" class="form"><div class="notice">${kind === "reserve" ? "Резерв покажет команде, что вы собираете этот материал. Прогресс увеличится после сдачи." : "Отмечайте только ресурсы, которые уже передали в общий склад."}<br>Доступно: <b>${quantityText(max, item.block_id)}</b></div><div class="qty-fields"><div class="field"><label for="quantity">Количество</label><input id="quantity" type="text" value="${Math.min(max, stackSize(item.block_id))}" placeholder="2ш 5ст 12" inputmode="text" autocomplete="off" required></div><div class="field"><label for="unit">Единица</label><select id="unit"><option value="1">Штуки</option><option value="${stackSize(item.block_id)}">Стаки</option><option value="${stackSize(item.block_id) * 27}">Шалкеры</option></select></div></div><div class="presets"><button class="btn small" type="button" data-add="${stackSize(item.block_id)}">+1 стак</button><button class="btn small" type="button" data-add="${stackSize(item.block_id) * 27}">+1 шалкер</button><button class="btn small" type="button" data-preset="${max}">Всё доступное</button></div><div class="helper">Можно вводить: 2ш 5ст 12. Шалкер = 27 стаков этого материала.</div><div id="quantity-hint" class="helper"></div><p id="action-error" class="error-inline" role="alert"></p><div class="dialog-actions"><button class="btn" type="button" data-do="close">Отмена</button><button class="btn primary" type="submit">${kind === "reserve" ? "Взять в работу" : "Подтвердить сдачу"}</button></div></form>`,
+    `<p>${esc(collectionItemLabel(item))}${item.scope === "prefill" ? " · предзаполнение" : ""}${kind === "deliver" && item.participant_id !== state.session?.participant_id ? " · за " + esc(item.nickname) : ""}</p>${collectionItemDetails(item)}<form id="quantity-form" class="form"><div class="notice">${kind === "reserve" ? "Резерв покажет команде, что вы собираете этот материал. Прогресс увеличится после сдачи." : "Отмечайте только ресурсы, которые уже передали в общий склад."}<br>Доступно: <b>${quantityText(max, item.block_id)}</b></div><div class="qty-fields"><div class="field"><label for="quantity">Количество</label><input id="quantity" type="text" value="${Math.min(max, stackSize(item.block_id))}" placeholder="2ш 5ст 12" inputmode="text" autocomplete="off" required></div><div class="field"><label for="unit">Единица</label><select id="unit"><option value="1">Штуки</option><option value="${stackSize(item.block_id)}">Стаки</option><option value="${stackSize(item.block_id) * 27}">Шалкеры</option></select></div></div><div class="presets"><button class="btn small" type="button" data-add="${stackSize(item.block_id)}">+1 стак</button><button class="btn small" type="button" data-add="${stackSize(item.block_id) * 27}">+1 шалкер</button><button class="btn small" type="button" data-preset="${max}">Всё доступное</button></div><div class="helper">Можно вводить: 2ш 5ст 12. Шалкер = 27 стаков этого материала.</div><div id="quantity-hint" class="helper"></div><p id="action-error" class="error-inline" role="alert"></p><div class="dialog-actions"><button class="btn" type="button" data-do="close">Отмена</button><button class="btn primary" type="submit">${kind === "reserve" ? "Взять в работу" : "Подтвердить сдачу"}</button></div></form>`,
   );
   activeAction = { kind, id, item, max };
   quantityHint();
@@ -690,7 +726,7 @@ function settings() {
   const p = state.data.project;
   showDialog(
     "Настройки сбора",
-    `<p>Настройки общие для всех, у кого есть секретная ссылка.</p><form class="form" id="settings-form"><div class="field"><label for="settings-title">Название сбора</label><input id="settings-title" name="title" maxlength="80" value="${esc(p.title)}" required></div><div class="field"><label for="notes">Заметка для команды</label><textarea id="notes" name="notes" rows="3" maxlength="500" placeholder="Где находится склад? Куда приносить ресурсы?">${esc(p.notes || "")}</textarea></div><div class="notice">Ссылка даёт доступ к просмотру и изменениям. Публичного поиска сборов нет. Передавайте её только своей команде.</div><button class="btn" type="button" data-do="export">Скачать список материалов · CSV</button><div class="dialog-actions"><button class="btn" type="button" data-do="close">Отмена</button><button class="btn primary" type="submit">Сохранить</button></div></form>`,
+    `<p>Настройки общие для всех, у кого есть секретная ссылка.</p><form class="form" id="settings-form"><div class="field"><label for="settings-title">Название сбора</label><input id="settings-title" name="title" maxlength="80" value="${esc(p.title)}" ${p.is_closed ? "disabled" : ""} required></div><div class="field"><label for="notes">Заметка для команды</label><textarea id="notes" name="notes" rows="3" maxlength="500" ${p.is_closed ? "disabled" : ""} placeholder="Где находится склад? Куда приносить ресурсы?">${esc(p.notes || "")}</textarea></div><div class="notice">Ссылка даёт доступ к просмотру и изменениям. Публичного поиска сборов нет. Передавайте её только своей команде.</div><div class="notice">${p.is_closed ? "Сбор закрыт: участники могут только просматривать его." : "Любой участник с секретной ссылкой может закрыть или снова открыть сбор."}</div><button class="btn" type="button" data-do="toggle-collection">${p.is_closed ? "Открыть сбор снова" : "Закрыть сбор"}</button><button class="btn" type="button" data-do="export">Скачать список материалов · CSV</button><div class="dialog-actions"><button class="btn" type="button" data-do="close">Отмена</button><button class="btn primary" type="submit" ${p.is_closed ? "disabled" : ""}>Сохранить</button></div></form>`,
   );
 }
 async function saveSettings(e) {
@@ -710,14 +746,40 @@ async function saveSettings(e) {
     e.submitter.disabled = false;
   }
 }
-async function share() {
+async function toggleCollection() {
+  const closing = !state.data.project.is_closed;
+  const prompt = closing
+    ? "Закрыть сбор? После этого команда сможет только просматривать его."
+    : "Открыть сбор снова и разрешить изменения участникам?";
+  if (!window.confirm(prompt)) return;
   try {
-    await navigator.clipboard.writeText(shareUrl());
-    toast("Секретная ссылка скопирована. Передайте её команде.");
+    await api("close", { project_id: state.id, is_closed: closing });
+    closeDialog();
+    await poll(true);
+    settings();
+    toast(closing ? "Сбор закрыт" : "Сбор снова открыт");
+  } catch (err) {
+    toast(err.message);
+  }
+}
+async function share() {
+  let url;
+  try {
+    const key = state.key.length > 24
+      ? (await api("share-key", { project_id: state.id })).share_key
+      : state.key;
+    url = shareUrl(state.id, key);
+  } catch (err) {
+    toast(err.message);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    toast("Короткая секретная ссылка скопирована. Передайте её команде.");
   } catch {
     showDialog(
       "Ссылка для команды",
-      `<p>Все, у кого есть эта ссылка, смогут просматривать и изменять сбор.</p><div class="field" style="margin-top:20px"><label for="share-link">Скопируйте ссылку целиком</label><input id="share-link" readonly value="${esc(shareUrl())}"></div><div class="dialog-actions"><button class="btn primary" data-do="close">Готово</button></div>`,
+      `<p>Все, у кого есть эта ссылка, смогут просматривать и изменять сбор.</p><div class="field" style="margin-top:20px"><label for="share-link">Скопируйте ссылку целиком</label><input id="share-link" readonly value="${esc(url)}"></div><div class="dialog-actions"><button class="btn primary" data-do="close">Готово</button></div>`,
     );
     $("#share-link").select();
   }
@@ -725,7 +787,7 @@ async function share() {
 function openLink() {
   showDialog(
     "Открыть сбор по ссылке",
-    `<p>Вставьте полную ссылку, которую вам передала команда.</p><form class="form" id="link-form"><div class="field"><label for="collection-link">Секретная ссылка</label><input id="collection-link" type="url" placeholder="https://d2omg.ru/l/#…" required></div><p id="link-error" class="error-inline" role="alert"></p><div class="dialog-actions"><button class="btn" type="button" data-do="close">Отмена</button><button class="btn primary">Открыть сбор</button></div></form>`,
+    `<p>Вставьте ссылку, которую вам передала команда.</p><form class="form" id="link-form"><div class="field"><label for="collection-link">Секретная ссылка</label><input id="collection-link" type="url" placeholder="https://d2omg.ru/l/ABCDE#k=…" required></div><p id="link-error" class="error-inline" role="alert"></p><div class="dialog-actions"><button class="btn" type="button" data-do="close">Отмена</button><button class="btn primary">Открыть сбор</button></div></form>`,
   );
 }
 function exportCsv() {
@@ -745,8 +807,10 @@ function exportCsv() {
       "В работе",
       "Осталось",
       "Излишек",
+      "Назначение",
+      "Данные предмета",
     ],
-    ...state.data.materials.map((m) => [
+    ...allCollectionMaterials().map((m) => [
       m.label,
       m.block_id,
       m.category,
@@ -755,6 +819,8 @@ function exportCsv() {
       m.reserved,
       Math.max(0, m.required - m.delivered),
       Math.max(0, m.delivered - m.required),
+      m.scope === "prefill" ? "Предзаполнение" : "Постройка",
+      m.item_data || "{}",
     ]),
   ];
   const url = URL.createObjectURL(
@@ -811,13 +877,25 @@ function parseAmount(text, id, multiplier = 1) {
   if (!Number.isSafeInteger(total)) throw Error("Слишком большое количество");
   return total;
 }
+function invalidateSavedSchematic() {
+  if (!state.id || schematicEditor.projectId !== state.id) return;
+  disposeEditor();
+  schematicEditor.request++;
+  Object.assign(schematicEditor, {
+    file: null, fileOrigin: null, original: null, preview: null, rules: [], metadata: {},
+    region: '', pendingRules: null, dirty: false, before: false, filterRegion: -1,
+    layer: Infinity, material: '', cameraPose: null, showBoxes: false, sourcePersisted: false,
+  });
+}
 async function undoChange(id, button) {
   if (busy) return;
   busy = true;
   if (button) button.disabled = true;
   try {
     await ensureSession();
+    const wasReplacement = state.data?.changes?.some((change) => Number(change.id) === Number(id) && change.kind === "replace");
     await api("undo", { ...auth(), change_id: Number(id) });
+    if (wasReplacement) invalidateSavedSchematic();
     if (dialog.open) closeDialog();
     await poll(true);
     toast("Действие отменено. Учёт ресурсов восстановлен.");
@@ -889,14 +967,17 @@ document.addEventListener("submit", (e) => {
       e.preventDefault();
       try {
         const u = new URL($("#collection-link").value),
-          p = new URLSearchParams(u.hash.slice(1));
-        if (!p.get("p") || !p.get("k")) throw Error();
+          p = new URLSearchParams(u.hash.slice(1)),
+          pathId = u.pathname.match(/^\/l\/([\w-]{1,16})\/?$/i)?.[1];
+        if ((!p.get("p") && !pathId) || !p.get("k")) throw Error();
+        const target = new URL(pathId ? "/l/" + pathId : "/l/", location.origin);
+        target.hash = p.toString();
         closeDialog();
-        if (location.hash === u.hash) route();
-        else location.hash = u.hash;
+        history.pushState(null, "", target.href);
+        route();
       } catch {
         $("#link-error").textContent =
-          "Нужна полная ссылка с секретным ключом после #";
+          "Нужна ссылка со случайным секретным ключом после #";
       }
     },
   };
@@ -1027,6 +1108,7 @@ document.addEventListener("click", (e) => {
     preferences,
     settings,
     share,
+    "toggle-collection": toggleCollection,
     history: renderHistory,
     replacements,
     close: closeDialog,
@@ -1324,7 +1406,7 @@ function renderReplacementPreview() {
       : 0;
   showDialog(
     "Проверьте замену",
-    `<div class="wizard-step"><b class="muted">✓</b><span class="muted">Материалы выбраны</span><i></i><b>02</b><span>Предварительный расчёт</span></div><div class="replace-summary"><div><small>Потребность</small><b>${fmt(p.total_required)}</b><span>количество блоков сохранится</span></div><div><small>Прогресс после замены</small><b>${pct}%</b><span>${fmt(p.counted_after)} подходят новому списку</span></div><div><small>Сохранится как излишек</small><b>${fmt(p.surplus_after)}</b><span>уже сданные блоки не пропадут</span></div></div><div class="replacement-preview">${p.changes.map((c) => `<article class="preview-row"><img src="${icon(c.block_id)}" alt="" width="42" height="42"><div><b>${esc(c.label)}</b><small>На складе: ${fmt(c.delivered)}${c.released ? " · освободится из резервов: " + fmt(c.released) : ""}${c.surplus ? " · излишек: " + fmt(c.surplus) : ""}</small></div><div class="preview-amount"><span>${fmt(c.before_required)}</span><b>→ ${fmt(c.after_required)}</b></div></article>`).join("")}</div>${p.released ? `<div class="notice">Освободится ${fmt(p.released)} шт. из действующих резервов старых материалов. Уже сданное и вклад участников сохранятся.</div>` : ""}<p class="helper" style="margin-top:15px">Замены списка сбора можно перенести в редактор схемы: посмотреть в 3D и скачать .litematic. Если команда изменит ресурсы, потребуется новый расчёт.</p><p class="error-inline" id="replacement-error" role="alert"></p><div class="dialog-actions"><button class="btn" data-editor-from-replacements>Редактор и .litematic</button><button class="btn" data-edit-replacements>← Исправить</button><button class="btn" data-preview-replacements>Пересчитать</button><button class="btn primary" data-apply-replacements>Применить замены</button></div>`,
+    `<div class="wizard-step"><b class="muted">✓</b><span class="muted">Материалы выбраны</span><i></i><b>02</b><span>Предварительный расчёт</span></div><div class="replace-summary"><div><small>Потребность</small><b>${fmt(p.total_required)}</b><span>количество блоков сохранится</span></div><div><small>Прогресс после замены</small><b>${pct}%</b><span>${fmt(p.counted_after)} подходят новому списку</span></div><div><small>Сохранится как излишек</small><b>${fmt(p.surplus_after)}</b><span>уже сданные блоки не пропадут</span></div></div><div class="replacement-preview">${p.changes.map((c) => `<article class="preview-row"><img src="${icon(c.block_id)}" alt="" width="42" height="42"><div><b>${esc(c.label)}</b><small>На складе: ${fmt(c.delivered)}${c.released ? " · освободится из резервов: " + fmt(c.released) : ""}${c.surplus ? " · излишек: " + fmt(c.surplus) : ""}</small></div><div class="preview-amount"><span>${fmt(c.before_required)}</span><b>→ ${fmt(c.after_required)}</b></div></article>`).join("")}</div>${p.released ? `<div class="notice">Освободится ${fmt(p.released)} шт. из действующих резервов старых материалов. Уже сданное и вклад участников сохранятся.</div>` : ""}<p class="helper" style="margin-top:15px">Если к сбору прикреплена схема, замены сохранятся в ней автоматически вместе со списком ресурсов. В редакторе можно проверить результат в 3D и скачать копию .litematic.</p><p class="error-inline" id="replacement-error" role="alert"></p><div class="dialog-actions"><button class="btn" data-editor-from-replacements>Редактор и .litematic</button><button class="btn" data-edit-replacements>← Исправить</button><button class="btn" data-preview-replacements>Пересчитать</button><button class="btn primary" data-apply-replacements>Применить замены</button></div>`,
     true,
   );
 }
@@ -1339,9 +1421,13 @@ async function applyReplacements(button) {
       rules: replacementRules(),
       revision: replacementDraft.plan.revision,
     });
+    if (r.schematic_saved) invalidateSavedSchematic();
     closeDialog();
     await poll(true);
-    showDialog("Замены применены", `<p>Список сбора обновлён. Теперь можно перенести эти же правила в схему, проверить её в 3D и скачать готовый .litematic.</p><div class="dialog-actions"><button class="btn" data-undo="${r.change_id}">Отменить замены</button><button class="btn" data-do="close">Готово</button><button class="btn primary" data-editor-from-replacements>${uiIcon("download")} Скачать изменённую схему</button></div>`);
+    const schematicMessage = r.schematic_saved
+      ? `Список сбора и схема проекта обновлены. «Готово» просто закроет это окно. Если нужна копия на компьютере, откройте редактор и скачайте .litematic.`
+      : `Список сбора обновлён, но в проекте нет прикреплённой схемы для сохранения изменений. Загрузите .litematic в редактор, чтобы схема хранилась вместе со сбором.`;
+    showDialog("Замены применены", `<p>${schematicMessage}</p><div class="dialog-actions"><button class="btn" data-undo="${r.change_id}">Отменить замены</button><button class="btn" data-do="close">Готово</button><button class="btn primary" data-editor-open-saved-schematic>${uiIcon("layers")} Открыть редактор схемы</button></div>`);
   } catch (err) {
     $("#replacement-error").textContent = err.message;
     button.disabled = false;
@@ -1454,4 +1540,104 @@ route();
 $(".skip").addEventListener("click", (e) => {
   e.preventDefault();
   main.focus();
+});
+
+function renderContainers() {
+  const containers = state.data.containers || [];
+  const tasks = state.data.container_fill || [];
+  const canGuide = tasks.length > 0 && state.data.project.has_schematic;
+  const guideMode = canGuide && (state.prefillView || '3d') === '3d';
+  const oldGuide = $('#prefill-guide');
+  const preservedGuide = guideMode && oldGuide && prefillGuide.node === oldGuide && prefillGuide.cacheKey === prefillGuideKey() ? oldGuide : null;
+  if (preservedGuide) preservedGuide.remove();
+  else disposePrefillGuide();
+  const byContainer = new Map(containers.map(c => [c.container_key, []]));
+  tasks.forEach(task => {
+    if (!byContainer.has(task.container_key)) byContainer.set(task.container_key, []);
+    byContainer.get(task.container_key).push(task);
+  });
+  const required = tasks.reduce((n, task) => n + task.required, 0);
+  const filled = tasks.reduce((n, task) => n + task.filled, 0);
+  const prefill = state.data.prefill_materials || [];
+  const gathered = prefill.reduce((n, item) => n + Math.min(item.required, item.delivered), 0);
+  const gathering = prefill.length ? `<section class="prefill-collection"><div class="container-materials-heading"><div><h3>Сбор для предзаполнения</h3><p>Берите предметы в работу и сдавайте в общий запас. Затем отмечайте их раскладку в контейнеры ниже.</p></div><b>Собрано ${fmt(gathered)} / ${fmt(required)}</b></div><div class="toolbar"><div class="search-box">${uiIcon("search")}<label class="visually-hidden" for="prefill-search">Поиск предметов для предзаполнения</label><input id="prefill-search" type="search" placeholder="Найти предмет…" value="${esc(state.prefillSearch || "")}"></div></div><div class="status-switch" role="group" aria-label="Статус сбора для предзаполнения">${[["remaining", "Осталось"], ["free", "Свободно"], ["all", "Все"]].map(([value, label]) => `<button data-prefill-status="${value}" aria-pressed="${(state.prefillStatus || "remaining") === value}">${label}</button>`).join("")}</div><div id="prefill-material-list"></div></section>` : "";
+  const groups = containers.map(container => {
+    const containerTasks = byContainer.get(container.container_key) || [];
+    const rows = containerTasks.map(task => {
+      let itemData = {};
+      try { itemData = JSON.parse(task.item_data || "{}"); } catch {}
+      const details = Object.keys(itemData).length
+        ? `<details class="container-item-nbt"><summary>Данные предмета</summary><pre>${esc(JSON.stringify(itemData, null, 2))}</pre></details>`
+        : "";
+      return `<article class="container-fill-row"><div class="container-fill-item"><div class="item"><img src="${icon(task.item_id)}" alt="" width="32" height="32"></div><div><b>${esc(task.item_label)}</b><small>Слот ${task.slot} · ${fmt(task.filled)} из ${fmt(task.required)}</small>${details}</div></div><label class="container-fill-input">Уже положили<input type="number" min="0" max="${task.required}" step="1" value="${task.filled}" data-container-fill="${task.id}" aria-label="Сколько ${esc(task.item_label)} уже положили в контейнер" ${state.data.project.is_closed ? "disabled" : ""}></label></article>`;
+    }).join("");
+    const total = containerTasks.reduce((n, task) => n + task.required, 0);
+    const done = containerTasks.reduce((n, task) => n + task.filled, 0);
+    const place = [container.x, container.y, container.z].every(v => v !== null) ? ` · ${container.x}, ${container.y}, ${container.z}` : "";
+    return `<section class="container-fill-card"><header><div><h3>${esc(container.container_name)}</h3><small>${esc(container.region_name)}${place} · ${esc(container.block_entity_id)}</small></div><b>${fmt(done)} / ${fmt(total)}</b></header>${rows || '<p class="helper">Контейнер найден в схеме, но в его инвентаре нет сохранённых предметов.</p>'}</section>`;
+  }).join("");
+  const note = state.data.project.has_schematic
+    ? '<p class="helper">Содержимое взято из предметных слотов NBT схемы. Отмечайте, сколько уже разложили; прогресс общий для команды.</p>'
+    : '<div class="notice">В этом старом сборе исходная схема ещё не прикреплена. Откройте режим «Редактор» и загрузите .litematic, чтобы извлечь содержимое контейнеров.</div>';
+  const empty = !containers.length && !tasks.length && state.data.project.has_schematic
+    ? '<div class="empty compact"><h3>Сохранённого содержимого контейнеров нет</h3><p>Схема может содержать пустые контейнеры. Некоторые источники не сохраняют их инвентарь в Litematica.</p></div>'
+    : "";
+  const placement = groups ? `<div class="prefill-placement-header"><h3 class="prefill-placement-heading">Раскладка по контейнерам</h3>${canGuide ? `<div class="status-switch" role="group" aria-label="Вид раскладки"><button data-prefill-view="3d" aria-pressed="${guideMode}">${uiIcon('move-3d')} На 3D-схеме</button><button data-prefill-view="list" aria-pressed="${!guideMode}">Список контейнеров</button></div>` : ''}</div>${guideMode ? prefillGuideMarkup() : groups}` : '';
+  $("#tab-content").innerHTML = `<div class="section-heading"><div><span class="eyebrow">По данным Litematica</span><h2>Предзаполнение контейнеров</h2><p>Предметы для сундуков, бочек, раздатчиков, печей и других блок-сущностей.</p></div><div class="prefill-heading-actions"><strong>${fmt(filled)} / ${fmt(required)} разложено</strong>${canGuide ? `<button class="btn small" data-guide-scroll>${uiIcon("move-3d")} Показать на 3D-схеме</button>` : ""}</div></div>${note}${gathering}${placement}${empty}`;
+  if (prefill.length) renderPrefillList();
+  if (guideMode) {
+    if (preservedGuide) $('#prefill-guide').replaceWith(preservedGuide);
+    mountPrefillGuide();
+  }
+}
+function renderPrefillList() {
+  const target = $("#prefill-material-list");
+  if (!target) return;
+  const query = (state.prefillSearch || "").trim().toLowerCase();
+  const status = state.prefillStatus || "remaining";
+  const items = (state.data.prefill_materials || []).filter(item =>
+    (!query || collectionItemLabel(item).toLowerCase().includes(query) || item.block_id.includes(query)) &&
+    (status === "all" || (status === "free" ? item.required > item.delivered + item.reserved : item.required > item.delivered))
+  ).sort((a, b) => (b.required - b.delivered) - (a.required - a.delivered) || a.id - b.id);
+  target.innerHTML = items.length
+    ? `<div class="material-head"><span>Материал</span><span>Нужно</span><span>Осталось</span><span style="text-align:right">Действия</span></div><div class="stock-list">${items.map(materialRow).join("")}</div>`
+    : '<div class="empty compact"><p>Нет предметов с выбранными фильтрами. Выберите «Все», чтобы увидеть весь список.</p></div>';
+}
+document.addEventListener("input", event => {
+  if (event.target.id === "prefill-search") {
+    state.prefillSearch = event.target.value;
+    renderPrefillList();
+  }
+});
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-prefill-status]");
+  if (!button) return;
+  state.prefillStatus = button.dataset.prefillStatus;
+  document.querySelectorAll("[data-prefill-status]").forEach(node => node.setAttribute("aria-pressed", String(node === button)));
+  renderPrefillList();
+});
+async function saveContainerFill(input) {
+  const task = (state.data.container_fill || []).find(row => row.id === Number(input.dataset.containerFill));
+  if (!task) return;
+  const value = Number(input.value);
+  if (!Number.isInteger(value) || value < 0 || value > task.required) {
+    input.value = task.filled;
+    return toast(`Введите число от 0 до ${task.required}`);
+  }
+  input.disabled = true;
+  try {
+    await api("container-fill", {project_id: state.id, task_id: task.id, filled: value});
+    task.filled = value;
+    renderContainers();
+    toast("Заполнение контейнера обновлено");
+  } catch (err) {
+    input.value = task.filled;
+    toast(err.message);
+  } finally {
+    if (input.isConnected && !state.data.project.is_closed) input.disabled = false;
+  }
+}
+document.addEventListener("change", ev => {
+  const input = ev.target;
+  if (input?.dataset.containerFill !== undefined) saveContainerFill(input);
 });

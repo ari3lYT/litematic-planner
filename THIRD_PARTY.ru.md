@@ -2,7 +2,7 @@
 
 # Сторонние материалы
 
-- Реестр блоков и свойств генерируется локально из зафиксированной версии [PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data) скриптом `scripts/prepare_registry.py`. Набор данных используется при установке и не входит в распространяемые исходники. Сведения об источнике: `data/editor-data-source.json`.
+- Скрипт `scripts/prepare_registry.py` локально генерирует реестр блоков и свойств, а также размеры стаков предметов из зафиксированной версии данных. Сведения об источнике указаны в `data/editor-data-source.json`. [PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data)
 - Three.js, MIT: уведомление для сгенерированных сборок находится в `static/three-LICENSE.txt`.
 - Иконки Lucide, ISC: `static/lucide-LICENSE.txt`.
 - nbtlib, NumPy и Litemapy устанавливаются как зависимости; их исходники здесь не включены.

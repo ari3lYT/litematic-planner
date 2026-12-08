@@ -29,6 +29,7 @@ A self-hosted web workspace for editing `.litematic` schematics and coordinating
 - Replace blocks globally or within one region, preserve compatible state properties, and download the edited schematic.
 - Move a schematic between the editor and a shared material collection without losing the draft.
 - Reserve materials, record deliveries, track contributors and organize warehouse chests.
+- Preview items already packed in schematic containers and track their deliveries separately from construction blocks.
 - Keep collaboration state in SQLite; process editor uploads in memory.
 
 ## Quick start

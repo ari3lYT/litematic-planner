@@ -63,7 +63,8 @@ class Tests(unittest.TestCase):
   for rules in [[{'source':'minecraft:stone','target':'minecraft:stick'}],[{'source':'minecraft:stone','target':'minecraft:glass','quantity':100000}],[{'source':'minecraft:stone','target':'minecraft:glass','quantity':1.5}]]:
    with self.assertRaises(ValueError):transformed(self.path,{'rules':rules})
  def test_tile_entity_replacement(self):
-  s=editor.read_schematic(self.path.read_bytes());r=s['Regions']['Negative'];r['TileEntities']=List[Compound]([Compound({'x':Int(-3),'y':Int(-1),'z':Int(-2),'id':String('minecraft:chest')})]);self.path.write_bytes(editor.write_schematic(s))
+  # Litematica stores block entities relative to the minimum corner, even in a negatively sized region.
+  s=editor.read_schematic(self.path.read_bytes());r=s['Regions']['Negative'];r['TileEntities']=List[Compound]([Compound({'x':Int(0),'y':Int(0),'z':Int(0),'id':String('minecraft:chest')})]);self.path.write_bytes(editor.write_schematic(s))
   transformed(self.path,{'region':'Negative','rules':[{'source':'minecraft:stone','target':'minecraft:glass'}]})
   after=editor.read_schematic((ROOT/'out.litematic').read_bytes());self.assertEqual(len(after['Regions']['Negative']['TileEntities']),0)
 

@@ -2,7 +2,7 @@
 
 # Third-party material
 
-- The block/property registry is generated locally from pinned [PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data) using `scripts/prepare_registry.py`. The dataset is a setup input and is not included in this source distribution. See `data/editor-data-source.json` for attribution.
+- `scripts/prepare_registry.py` generates the block and property registry and item stack sizes locally from pinned data. See `data/editor-data-source.json` for attribution. [PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data)
 - Three.js, MIT: generated bundles include `static/three-LICENSE.txt`.
 - Lucide icons, ISC: `static/lucide-LICENSE.txt`.
 - nbtlib, NumPy and Litemapy are installed as dependencies, not vendored here.

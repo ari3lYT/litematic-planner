@@ -49,7 +49,7 @@ export async function mountSchematic(container, data, options = {}) {
       side: THREE.DoubleSide, depthWrite: !transparent});
     resources.push(mat, geometry);
     const mesh = new THREE.InstancedMesh(geometry, mat, voxels.length);
-    mesh.userData = {voxels, visibleVoxels: [], entry};
+    mesh.userData = {voxels, visibleVoxels: [], entry, baseMaterial: {transparent: mat.transparent, opacity: mat.opacity, depthWrite: mat.depthWrite}};
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.frustumCulled = false;
     group.add(mesh);
@@ -70,7 +70,75 @@ export async function mountSchematic(container, data, options = {}) {
   scene.add(regionBoxes);
   const selection = new THREE.Box3Helper(new THREE.Box3(), 0x76a7ff);
   selection.visible = false;
+  selection.material.depthTest = false;
+  selection.renderOrder = 1002;
   scene.add(selection);
+  const markerGroup = new THREE.Group();
+  group.add(markerGroup);
+  let markerSprites = [], containerEntries = [], selectedContainer = '';
+  function paintMarker(sprite) {
+    const entry = sprite.userData.entry;
+    const image = sprite.material.map.image, ctx = image.getContext('2d');
+    const color = {pending: '#f4b860', partial: '#65a7ff', done: '#5cd6a0'}[entry.status] || '#f4b860';
+    ctx.clearRect(0, 0, 96, 96);
+    ctx.beginPath(); ctx.arc(48, 48, 38, 0, Math.PI * 2);
+    ctx.fillStyle = '#101820'; ctx.fill();
+    ctx.strokeStyle = entry.key === selectedContainer ? '#ffffff' : color;
+    ctx.lineWidth = entry.key === selectedContainer ? 10 : 6; ctx.stroke();
+    ctx.fillStyle = color; ctx.font = 'bold 32px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(String(entry.number), 48, 49);
+    sprite.material.map.needsUpdate = true;
+  }
+  function clearMarkers() {
+    for (const sprite of markerSprites) {
+      sprite.material.map.dispose(); sprite.material.dispose(); markerGroup.remove(sprite);
+    }
+    markerSprites = [];
+  }
+  function selectContainer(key, focus = false) {
+    selectedContainer = key || '';
+    const entry = containerEntries.find(item => item.key === key);
+    if (entry) {
+      const min = new THREE.Vector3(...entry.position).sub(center);
+      selection.box.set(min, min.clone().addScalar(1));
+      selection.visible = true;
+      if (focus) {
+        const target = min.clone().addScalar(.5);
+        const direction = camera.position.clone().sub(controls.target).normalize();
+        if (!direction.lengthSq()) direction.set(1, .8, 1).normalize();
+        controls.target.copy(target);
+        camera.position.copy(target).addScaledVector(direction, 6);
+        camera.near = .02; camera.updateProjectionMatrix(); controls.update();
+      }
+    } else selection.visible = false;
+    markerSprites.forEach(paintMarker);
+  }
+  function setContainers(entries = []) {
+    clearMarkers();
+    containerEntries = entries;
+    for (const entry of entries) {
+      if (!Array.isArray(entry.position) || entry.position.length !== 3 || !entry.position.every(Number.isFinite)) continue;
+      const image = document.createElement('canvas'); image.width = image.height = 96;
+      const texture = new THREE.CanvasTexture(image);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      const material = new THREE.SpriteMaterial({map: texture, depthTest: false, depthWrite: false, sizeAttenuation: false});
+      const sprite = new THREE.Sprite(material);
+      sprite.position.fromArray(entry.position).add(new THREE.Vector3(.5, 1.2, .5));
+      sprite.scale.set(.045, .045, 1); sprite.renderOrder = 1001;
+      sprite.userData.entry = entry;
+      markerGroup.add(sprite); markerSprites.push(sprite); paintMarker(sprite);
+    }
+    selectContainer(selectedContainer);
+  }
+  function ghost(value) {
+    for (const mesh of meshes) {
+      const base = mesh.userData.baseMaterial;
+      mesh.material.transparent = value || base.transparent;
+      mesh.material.opacity = value ? Math.min(.16, base.opacity) : base.opacity;
+      mesh.material.depthWrite = value ? false : base.depthWrite;
+      mesh.material.needsUpdate = true;
+    }
+  }
   function update(next = {}) {
     filter = { ...filter, ...next };
     let n = 0;
@@ -119,9 +187,23 @@ export async function mountSchematic(container, data, options = {}) {
     if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5 || e.button !== 0) return;
     const rect = canvas.getBoundingClientRect();
     raycaster.setFromCamera(new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, -(e.clientY - rect.top) / rect.height * 2 + 1), camera);
+    const marker = raycaster.intersectObjects(markerSprites)[0];
+    if (marker) {
+      const entry = marker.object.userData.entry;
+      selectContainer(entry.key);
+      options.onContainerPick?.(entry.key);
+      return;
+    }
     const hit = raycaster.intersectObjects(meshes)[0];
     if (!hit) { selection.visible = false; options.onPick?.(null); return; }
     const v = hit.object.userData.visibleVoxels[hit.instanceId];
+    const region = data.regions[v[4]].name;
+    const targetContainer = containerEntries.find(entry => entry.region === region && entry.position.every((value, index) => value === v[index]));
+    if (targetContainer) {
+      selectContainer(targetContainer.key);
+      options.onContainerPick?.(targetContainer.key);
+      return;
+    }
     const min = new THREE.Vector3(v[0], v[1], v[2]).sub(center);
     selection.box.set(min, min.clone().addScalar(1));
     selection.visible = true;
@@ -147,6 +229,8 @@ export async function mountSchematic(container, data, options = {}) {
   const rect = container.getBoundingClientRect();
   camera.aspect = Math.max(rect.width, 1) / Math.max(rect.height, 1);
   view();
+  setContainers(options.containers || []);
+  ghost(!!options.ghost);
   if (options.pose) {
     camera.position.fromArray(options.pose.position);
     controls.target.fromArray(options.pose.target);
@@ -154,13 +238,14 @@ export async function mountSchematic(container, data, options = {}) {
   }
   animate();
   return {
-    update, view,
+    update, view, containers: setContainers, selectContainer, ghost,
     modelInfo: {version:pack.version, missing:[...new Set(missingModels)]},
     pose() { return {position: camera.position.toArray(), target: controls.target.toArray()}; },
     boxes(value) { regionBoxes.visible = value; },
     theme(dark) { scene.background.set(dark ? '#12151b' : '#e9edf4'); },
     dispose() {
       disposed = true; cancelAnimationFrame(raf); resize.disconnect(); controls.dispose();
+      clearMarkers();
       for (const m of meshes) m.dispose();
       resources.forEach(x => x.dispose());
       for (const obj of [...regionBoxes.children, grid, selection]) { obj.geometry?.dispose(); obj.material?.dispose(); }

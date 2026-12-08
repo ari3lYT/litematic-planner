@@ -1,4 +1,4 @@
-"""Lossless Litematica edits; uploads are processed in memory, never persisted."""
+"""Lossless Litematica edits and bounded extraction of schematic metadata."""
 from __future__ import annotations
 
 import gzip
@@ -120,13 +120,15 @@ def edit_schematic(schematic, options):
             raise ValueError('Некорректное правило замены')
         source, target = str(rule.get('source', '')), str(rule.get('target', ''))
         quantity = rule.get('quantity')
-        if target not in BLOCKS or not source or source == target or source in by_source:
-            raise ValueError('Выберите разные блоки. Для исходного блока разрешено одно правило')
+        if target not in BLOCKS or not source or source == target:
+            raise ValueError('Выберите разные исходный и новый блоки')
         if quantity is not None and (type(quantity) is not int or quantity < 1):
             raise ValueError('Количество замены должно быть положительным целым числом')
         entry = {'source': source, 'target': target, 'quantity': quantity, 'changed': 0}
-        by_source[source] = entry
+        by_source.setdefault(source, []).append(entry)
         normalized.append(entry)
+    if any(len(group) > 1 and any(rule['quantity'] is None for rule in group) for group in by_source.values()):
+        raise ValueError('При нескольких заменах одного блока укажите количество для каждой')
     region_filter = str(options.get('region', ''))
     if region_filter and region_filter not in schematic['Regions']:
         raise ValueError('Регион не найден')
@@ -140,37 +142,37 @@ def edit_schematic(schematic, options):
         original = values.copy() if rules else values
         lookup = {state_key(s): i for i, s in enumerate(palette)}
         changed_positions = np.zeros(len(values), dtype=bool)
-        for source, rule in by_source.items():
+        for source, source_rules in by_source.items():
             source_indexes = [i for i, s in enumerate(original_palette) if str(s['Name']) == source]
             positions = np.flatnonzero(np.isin(original, source_indexes))
-            if rule['quantity'] is not None:
-                positions = positions[:max(0, rule['quantity'] - rule['changed'])]
-            for index in source_indexes:
-                selected = positions[original[positions] == index]
-                if not len(selected):
-                    continue
-                target = target_state(original_palette[index], rule['target'], preserve)
-                key = state_key(target)
-                if key not in lookup:
-                    lookup[key] = len(palette)
-                    palette.append(target)
-                values[selected] = lookup[key]
-                changed_positions[selected] = True
-                rule['changed'] += len(selected)
+            for rule in source_rules:
+                take = len(positions) if rule['quantity'] is None else max(0, rule['quantity'] - rule['changed'])
+                selected_positions, positions = positions[:take], positions[take:]
+                for index in source_indexes:
+                    selected = selected_positions[original[selected_positions] == index]
+                    if not len(selected):
+                        continue
+                    target = target_state(original_palette[index], rule['target'], preserve)
+                    key = state_key(target)
+                    if key not in lookup:
+                        lookup[key] = len(palette)
+                        palette.append(target)
+                    values[selected] = lookup[key]
+                    changed_positions[selected] = True
+                    rule['changed'] += len(selected)
         if changed_positions.any():
             region['BlockStates'] = encode(values, len(palette))
             sx, sy, sz = [abs(int(region['Size'][a])) for a in 'xyz']
-            # Tile entity coordinates are relative to the region origin, including negative sizes.
-            mins = [min(0, int(region['Size'][a]) + 1) for a in 'xyz']
+            # Block entity and scheduled tick coordinates use the block container's minimum corner.
             def keep_record(record):
                 try:
-                    x, y, z = [int(record[a]) - mins[i] for i, a in enumerate('xyz')]
+                    x, y, z = [int(record[a]) for a in 'xyz']
                     index = (y * sz + z) * sx + x
                     return not (0 <= x < sx and 0 <= y < sy and 0 <= z < sz and changed_positions[index])
                 except (KeyError, ValueError, TypeError):
                     return True
             # Data for a replaced chest/furnace/etc must not attach to a different block.
-            for key in ('TileEntities', 'PendingBlockTicks', 'PendingFluidTicks'):
+            for key in ('TileEntities', 'BlockEntities', 'PendingBlockTicks', 'PendingFluidTicks'):
                 if key in region:
                     region[key] = type(region[key])([r for r in region[key] if keep_record(r)])
     for rule in normalized:
@@ -190,8 +192,34 @@ def edit_schematic(schematic, options):
     return normalized
 
 
+def nbt_summary(value, depth=0):
+    if depth >= 5:
+        text = str(value)
+        return text[:240] + ("…" if len(text) > 240 else "")
+    if isinstance(value, Compound) or hasattr(value, "items") and not isinstance(value, (str, bytes)):
+        out = {}
+        for index, (key, child) in enumerate(value.items()):
+            if index >= 80:
+                out["…"] = "остальные поля скрыты"
+                break
+            out[str(key)] = nbt_summary(child, depth + 1)
+        return out
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return str(value) if isinstance(value, String) else value
+    if isinstance(value, (list, tuple)) or type(value).__name__.endswith("Array"):
+        items = list(value)
+        result = [nbt_summary(child, depth + 1) for child in items[:80]]
+        if len(items) > 80:
+            result.append(f"… ещё {len(items) - 80}")
+        return result
+    text = str(value)
+    return text[:240] + ("…" if len(text) > 240 else "")
+
+
 def preview(schematic, label_for):
     regions, counts, palette, palette_lookup, voxels, decoded = [], Counter(), [], {}, [], []
+    containers, block_entities, entities, tick_counts = [], [], [], []
+    region_fields = []
     low, high = [math.inf] * 3, [-math.inf] * 3
     total_volume = non_air = 0
     for name, region in schematic['Regions'].items():
@@ -219,9 +247,59 @@ def preview(schematic, label_for):
                 palette.append({'id': block_id, 'properties': dict(key[1]), 'label': label_for(block_id)})
             mapping.append(palette_lookup[key])
         volume = math.prod(dims)
-        regions.append({'name': str(name), 'size': size, 'position': pos, 'min': origin,
+        region_name = str(name)
+        region_fields.append({'name': region_name, 'fields': [str(k) for k in region.keys()],
+                             'extra': {str(k): nbt_summary(v) for k, v in region.items()
+                                       if str(k) not in ('BlockStates', 'BlockStatePalette', 'TileEntities',
+                                                        'BlockEntities', 'Entities', 'PendingBlockTicks',
+                                                        'PendingFluidTicks', 'Position', 'Size')}})
+        tile_entities = region.get('TileEntities', region.get('BlockEntities', []))
+        for tile_index, tile in enumerate(tile_entities):
+            block_entity_id = str(tile.get('id', tile.get('Id', 'unknown')))
+            position = [int(tile.get(axis, 0)) for axis in 'xyz']
+            items = []
+            for item_index, item in enumerate(tile.get('Items', [])):
+                item_id = str(item.get('id', item.get('Id', '')))
+                quantity = int(item.get('Count', item.get('count', 0)))
+                if not item_id or quantity <= 0:
+                    continue
+                slot = int(item.get('Slot', item.get('slot', item_index)))
+                item_nbt = {str(k): nbt_summary(v) for k, v in item.items()
+                            if str(k) not in ('id', 'Id', 'Count', 'count', 'Slot', 'slot')}
+                items.append({'id': item_id, 'label': label_for(item_id), 'count': quantity,
+                              'slot': slot, 'nbt': item_nbt})
+            details = {'region': region_name, 'id': block_entity_id, 'label': label_for(block_entity_id),
+                       'position': position, 'schematic_position': [origin[i] + position[i] for i in range(3)],
+                       'fields': [str(k) for k in tile.keys()],
+                       'items': items, 'nbt': nbt_summary(tile)}
+            if len(block_entities) < 10000:
+                block_entities.append(details)
+            marker = ('chest', 'barrel', 'shulker_box', 'hopper', 'dispenser', 'dropper',
+                      'furnace', 'smoker', 'blast_furnace', 'brewing_stand', 'crafter',
+                      'beehive', 'decorated_pot', 'jukebox')
+            if items or any(part in block_entity_id for part in marker):
+                details['key'] = f'{region_name}:{tile_index}'
+                containers.append(details)
+        for entity in region.get('Entities', []):
+            if len(entities) >= 10000:
+                break
+            entities.append({'region': region_name,
+                             'id': str(entity.get('id', entity.get('Id', 'unknown'))),
+                             'position': nbt_summary(entity.get('Pos', [])),
+                             'fields': [str(k) for k in entity.keys()],
+                             'nbt': nbt_summary(entity)})
+        pending_block = list(region.get('PendingBlockTicks', []))
+        pending_fluid = list(region.get('PendingFluidTicks', []))
+        if pending_block or pending_fluid:
+            tick_counts.append({'region': region_name, 'block': len(pending_block), 'fluid': len(pending_fluid),
+                                'block_truncated': len(pending_block) > 30,
+                                'fluid_truncated': len(pending_fluid) > 30,
+                                'block_samples': [nbt_summary(x) for x in pending_block[:30]],
+                                'fluid_samples': [nbt_summary(x) for x in pending_fluid[:30]]})
+        regions.append({'name': region_name, 'size': size, 'position': pos, 'min': origin,
                         'blocks': solid, 'volume': volume, 'palette_size': len(states),
-                        'entities': len(region.get('Entities', [])), 'tile_entities': len(region.get('TileEntities', []))})
+                        'entities': len(region.get('Entities', [])), 'tile_entities': len(tile_entities),
+                        'pending_block_ticks': len(pending_block), 'pending_fluid_ticks': len(pending_fluid)})
         total_volume += volume
         non_air += solid
         decoded.append((values, dims, origin, mapping, states))
@@ -258,12 +336,17 @@ def preview(schematic, label_for):
         metadata['TotalBlocks'] = Int(non_air)
         metadata['TotalVolume'] = Int(total_volume)
         metadata['RegionCount'] = Int(len(regions))
+    root_fields = {str(k): nbt_summary(v) for k, v in schematic.items() if str(k) != 'Regions'}
     return {'metadata': {k: str(metadata.get(k, '')) for k in ('Name', 'Author', 'Description')},
+            'metadata_fields': [{'key': str(k), 'value': nbt_summary(v)} for k, v in metadata.items()],
+            'root_fields': root_fields, 'region_fields': region_fields,
             'created': int(metadata.get('TimeCreated', 0)), 'modified': int(metadata.get('TimeModified', 0)),
             'format_version': int(schematic.get('Version', 0)),
             'data_version': int(schematic.get('MinecraftDataVersion', 0)),
             'minecraft_version': VERSIONS.get(str(int(schematic.get('MinecraftDataVersion', 0))), ''),
             'regions': regions, 'bounds': {'min': low, 'max': high}, 'volume': total_volume,
+            'containers': containers, 'block_entities': block_entities,
+            'entities': entities, 'pending_ticks': tick_counts,
             'blocks': non_air, 'palette': palette, 'voxels': voxels,
             'surface_blocks': total_surface, 'sampled': stride > 1, 'surface_only': non_air > PREVIEW_LIMIT,
             'materials': [{'id': k, 'label': label_for(k), 'count': v} for k, v in counts.most_common() if v]}

@@ -28,3 +28,5 @@ logs/
 planner.sqlite3*
 
 /data/editor-blocks.json
+/data/editor-items.json
+/data/schematics/

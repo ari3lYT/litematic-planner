@@ -14,23 +14,23 @@ function projectNav() {
   const active = currentSection();
   return `<nav class="app-nav" aria-label="Навигация по сбору"><div class="nav-label">РАБОЧЕЕ ПРОСТРАНСТВО</div><div class="nav-sections" role="tablist" aria-label="Разделы сбора">${[
     ["materials", "layout-grid", "Материалы"],
-    ["editor", "layers", "Редактор схемы"],
+    ["containers", "package", "Заполнение контейнеров"],
     ["chests", "box", "3D-склад"],
     ["mine", "list-checks", "Мои задачи"],
     ["team", "users", "Команда"],
   ]
     .map(
       ([id, icon, label]) =>
-        `<button role="tab" id="tab-${id}" data-section="${id}" aria-controls="tab-content" aria-selected="${id === active}" tabindex="${id === active ? 0 : -1}">${uiIcon(icon)}<span>${label}</span>${id === "editor" ? '<small class="feature-new">NEW!</small>' : ""}${id === "mine" ? '<b id="nav-task-count" class="nav-count"></b>' : ""}</button>`,
+        `<button role="tab" id="tab-${id}" data-section="${id}" aria-controls="tab-content" aria-selected="${id === active}" tabindex="${id === active ? 0 : -1}">${uiIcon(icon)}<span>${label}</span>${id === "mine" ? '<b id="nav-task-count" class="nav-count"></b>' : ""}</button>`,
     )
     .join(
       "",
-    )}</div><div class="nav-utilities"><div class="nav-label">ИНСТРУМЕНТЫ</div><button data-do="replacements">${uiIcon("arrow-left-right")}<span>Замены блоков</span></button><button data-do="history">${uiIcon("history")}<span>История</span></button><button data-do="export">${uiIcon("download")}<span>Экспорт списка</span></button></div><div class="nav-foot"><span>${uiIcon("lock")} Доступ по ссылке</span><p>Ваши сборы видите только вы и приглашённые.</p></div></nav>`;
+    )}</div><div class="nav-utilities"><div class="nav-label">ИНСТРУМЕНТЫ</div><button data-do="history">${uiIcon("history")}<span>История</span></button><button data-do="export">${uiIcon("download")}<span>Экспорт списка</span></button></div><div class="nav-foot"><span>${uiIcon("lock")} Доступ по ссылке</span><p>Ваши сборы видите только вы и приглашённые.</p></div></nav>`;
 }
 function projectOverview() {
   const t = totals(),
     pct = Math.round((t.delivered / t.required) * 100) || 0;
-  return `<section class="overview" aria-label="Прогресс сбора"><div class="overview-main"><div class="overview-top"><div><span>Собрано ресурсов</span><strong>${pct}<em>%</em></strong></div><span>${fmt(t.delivered)} <small>/ ${fmt(t.required)}</small></span></div><div class="progress-track" role="progressbar" aria-label="Собрано ресурсов" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${Math.min(100, pct)}%"></i></div></div><div class="overview-stat"><span>Осталось собрать</span><b>${fmt(t.required - t.delivered)}</b><small>${fmt(Math.max(0, t.required - t.delivered - t.reserved))} свободно</small></div><div class="overview-stat"><span>В работе у команды</span><b>${fmt(t.reserved)}</b><small>${state.data.people.length} участников</small></div></section>`;
+  return `<section class="overview" aria-label="Прогресс сбора"><div class="overview-main"><div class="overview-top"><div><span>${state.tab === "containers" ? "Собрано для предзаполнения" : "Собрано ресурсов"}</span><strong>${pct}<em>%</em></strong></div><span>${fmt(t.delivered)} <small>/ ${fmt(t.required)}</small></span></div><div class="progress-track" role="progressbar" aria-label="${state.tab === "containers" ? "Собрано для предзаполнения" : "Собрано ресурсов"}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${Math.min(100, pct)}%"></i></div></div><div class="overview-stat"><span>Осталось собрать</span><b>${fmt(t.required - t.delivered)}</b><small>${fmt(Math.max(0, t.required - t.delivered - t.reserved))} свободно</small></div><div class="overview-stat"><span>В работе у команды</span><b>${fmt(t.reserved)}</b><small>${state.data.people.length} участников</small></div></section>`;
 }
 function refreshOverview() {
   const old = $(".overview");
@@ -52,12 +52,19 @@ function syncNavigation() {
     b.setAttribute("aria-selected", String(b.dataset.section === active));
     b.tabIndex = b.dataset.section === active ? 0 : -1;
   });
-  $("#tab-content")?.setAttribute("aria-labelledby", "tab-" + active);
+  const panel = $("#tab-content");
+  if (panel) {
+    if (state.tab === "editor") {
+      panel.removeAttribute("aria-labelledby");
+      panel.setAttribute("aria-label", "Редактор схемы");
+    } else {
+      panel.removeAttribute("aria-label");
+      panel.setAttribute("aria-labelledby", "tab-" + active);
+    }
+  }
   refreshOverview();
 }
-function navigateSection(section, transferChecked = false) {
-  if (section === "editor" && state.tab !== "editor" && !transferChecked)
-    return suggestSchematicTransfer("editor", () => navigateSection(section, true));
+function navigateSection(section) {
   if (section === "chests" || section === "materials") {
     state.tab = "materials";
     prefs.view =
@@ -66,12 +73,19 @@ function navigateSection(section, transferChecked = false) {
   } else state.tab = section;
   renderTab();
   syncNavigation();
+  const globalMode = state.tab === "editor" ? "editor" : "collection";
+  document.querySelectorAll(".home-tools [data-home-mode]").forEach(link => {
+    const active = link.dataset.homeMode === globalMode;
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
   if (matchMedia("(max-width:760px)").matches)
     $("#tab-content")?.scrollIntoView({ block: "start", behavior: "auto" });
 }
 function quickCollect() {
   showDialog(
-    "Сдать ресурсы",
+    state.tab === "containers" ? "Сдать предметы для предзаполнения" : "Сдать ресурсы",
     `<p>Выберите материал. Сдача сразу обновит общий прогресс.</p><div class="search-box quick-search">${uiIcon("search")}<label class="visually-hidden" for="quick-search">Найти материал для сдачи</label><input id="quick-search" type="search" placeholder="Название материала…" autocomplete="off"></div><div id="quick-results" class="quick-results"></div>`,
   );
   quickCollectResults("");
@@ -79,7 +93,7 @@ function quickCollect() {
 }
 function quickCollectResults(query) {
   const q = query.trim().toLowerCase(),
-    items = state.data.materials.filter(
+    items = (state.tab === "containers" ? state.data.prefill_materials || [] : state.data.materials).filter(
       (m) =>
         m.required > m.delivered &&
         (!q || m.label.toLowerCase().includes(q) || m.block_id.includes(q)),
@@ -89,7 +103,7 @@ function quickCollectResults(query) {
       .slice(0, 80)
       .map((m) => {
         const free = Math.max(0, m.required - m.delivered - m.reserved);
-        return `<button class="quick-material" data-action="${free ? "collect" : "assignments"}" data-id="${m.id}"><img src="${icon(m.block_id)}" width="32" height="32" alt=""><span><b>${esc(m.label)}</b><small>${free ? fmt(free) + " свободно для сдачи" : "Сдать из резерва команды"}</small></span>${uiIcon("chevron-right")}</button>`;
+        return `<button class="quick-material" data-action="${free ? "collect" : "assignments"}" data-id="${m.id}"><img src="${icon(m.block_id)}" width="32" height="32" alt=""><span><b>${esc(collectionItemLabel(m))}</b><small>${free ? fmt(free) + " свободно для сдачи" : "Сдать из резерва команды"}</small></span>${uiIcon("chevron-right")}</button>`;
       })
       .join("") ||
     '<div class="empty"><h3>Ничего не найдено</h3><p>Попробуйте другое название.</p></div>';
@@ -105,6 +119,7 @@ function updateTheme() {
     : "#f5f5f7";
   chestScene?.theme?.(dark);
   schematicEditor.scene?.theme?.(dark);
+  if (typeof prefillGuide !== 'undefined') prefillGuide.scene?.theme?.(dark);
 }
 const uiButtonIcons = {
   share: "link",

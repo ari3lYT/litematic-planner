@@ -27,6 +27,7 @@ import schematic_editor
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("LITEMATIC_DB", BASE_DIR / "planner.sqlite3"))
 INDEX_PATH = BASE_DIR / "static" / "index.html"
+SCHEMATIC_DIR = BASE_DIR / "data" / "schematics"
 TEXTURES_PATH = BASE_DIR / "static" / "textures"
 RENDERS_PATH = BASE_DIR / "static" / "renders"
 LANG_PATH = BASE_DIR / "data" / "ru_ru_blocks.json"
@@ -34,6 +35,9 @@ MAX_UPLOAD = 40 * 1024 * 1024
 DB_LOCK = threading.RLock()
 EDITOR_SLOTS = threading.BoundedSemaphore(2)
 RU_BLOCKS = json.loads(LANG_PATH.read_text("utf-8")) if LANG_PATH.exists() else {}
+ITEMS_PATH = BASE_DIR / 'data' / 'editor-items.json'
+ITEM_STACK_SIZES = {'minecraft:' + item['name']: item['stackSize']
+                    for item in json.loads(ITEMS_PATH.read_text())} if ITEMS_PATH.exists() else {}
 
 RU_NAMES = {
     "stone": "Камень", "cobblestone": "Булыжник", "dirt": "Земля",
@@ -63,6 +67,15 @@ def db() -> sqlite3.Connection:
     return conn
 
 
+def new_short_code(conn: sqlite3.Connection) -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(100):
+        code = "".join(secrets.choice(alphabet) for _ in range(5))
+        if not conn.execute("SELECT 1 FROM projects WHERE short_code=?", (code,)).fetchone():
+            return code
+    raise RuntimeError("Не удалось подобрать короткий код сбора")
+
+
 def init_db() -> None:
     with DB_LOCK, db() as conn:
         conn.executescript("""
@@ -75,6 +88,19 @@ def init_db() -> None:
           block_id TEXT NOT NULL, label TEXT NOT NULL, category TEXT NOT NULL, required INTEGER NOT NULL,
           delivered INTEGER NOT NULL DEFAULT 0, placed INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS schematic_containers (
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          container_key TEXT NOT NULL, container_name TEXT NOT NULL, region_name TEXT NOT NULL,
+          block_entity_id TEXT NOT NULL, x INTEGER, y INTEGER, z INTEGER, fields_json TEXT NOT NULL DEFAULT '[]',
+          PRIMARY KEY(project_id, container_key)
+        );
+        CREATE TABLE IF NOT EXISTS container_fill_tasks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          container_key TEXT NOT NULL, slot INTEGER NOT NULL, item_id TEXT NOT NULL, item_label TEXT NOT NULL,
+          item_data TEXT NOT NULL DEFAULT '{}', required INTEGER NOT NULL CHECK(required>0),
+          filled INTEGER NOT NULL DEFAULT 0 CHECK(filled>=0), UNIQUE(project_id, container_key, slot, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_container_fill_project ON container_fill_tasks(project_id,container_key,slot);
         CREATE TABLE IF NOT EXISTS participants (
           id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
           nickname TEXT NOT NULL, token_hash TEXT NOT NULL, joined_at INTEGER NOT NULL
@@ -124,12 +150,48 @@ def init_db() -> None:
             conn.execute("ALTER TABLE projects ADD COLUMN key_hash TEXT NOT NULL DEFAULT ''")
         if "notes" not in columns:
             conn.execute("ALTER TABLE projects ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+        if "short_code" not in columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN short_code TEXT")
+        if "is_closed" not in columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN is_closed INTEGER NOT NULL DEFAULT 0")
+        for row in conn.execute("SELECT id FROM projects WHERE short_code IS NULL OR short_code=''").fetchall():
+            conn.execute("UPDATE projects SET short_code=? WHERE id=?", (new_short_code(conn), row["id"]))
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_short_code ON projects(short_code)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS project_share_keys (
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                key_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(project_id, key_hash)
+            )
+        """)
+        material_columns = {row[1] for row in conn.execute("PRAGMA table_info(materials)")}
+        if "scope" not in material_columns:
+            conn.execute("ALTER TABLE materials ADD COLUMN scope TEXT NOT NULL DEFAULT 'build'")
+        if "item_data" not in material_columns:
+            conn.execute("ALTER TABLE materials ADD COLUMN item_data TEXT NOT NULL DEFAULT '{}'")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_prefill_material ON materials(project_id,block_id,item_data) WHERE scope='prefill'")
+        for row in conn.execute("SELECT DISTINCT project_id FROM container_fill_tasks").fetchall():
+            sync_prefill_materials(conn, row[0])
 
 
 def require_access(conn, project_id, key):
     row = conn.execute("SELECT key_hash FROM projects WHERE id=?", (project_id,)).fetchone()
-    if not row or not row[0] or not secrets.compare_digest(row[0], token_hash(key)):
-        raise PermissionError("Сбор недоступен. Откройте полную секретную ссылку.")
+    supplied_hash = token_hash(key)
+    valid = bool(row and row[0] and secrets.compare_digest(row[0], supplied_hash))
+    if not valid:
+        extra_keys = conn.execute(
+            "SELECT key_hash FROM project_share_keys WHERE project_id=?", (project_id,)
+        ).fetchall()
+        valid = any(secrets.compare_digest(item[0], supplied_hash) for item in extra_keys)
+    if not valid:
+        raise PermissionError("Сбор недоступен. Проверьте секретную ссылку.")
+
+
+def require_project_open(conn, project_id):
+    row = conn.execute("SELECT is_closed FROM projects WHERE id=?", (project_id,)).fetchone()
+    if row and row["is_closed"]:
+        raise PermissionError("Сбор закрыт и доступен только для просмотра.")
 
 
 def clean_name(block_id: str) -> str:
@@ -294,6 +356,142 @@ def parse_litematic(path: Path) -> Counter[str]:
     if not counts:
         raise ValueError("В схеме не найдено блоков")
     return counts
+
+
+def insert_schematic_containers(conn: sqlite3.Connection, project_id: str, data: dict) -> None:
+    for container in data.get("containers", []):
+        key = str(container.get("key", ""))[:300]
+        if not key:
+            continue
+        position = container.get("position") or [None, None, None]
+        fields_json = json.dumps(container.get("fields", []), ensure_ascii=False)
+        conn.execute(
+            "INSERT OR REPLACE INTO schematic_containers(project_id,container_key,container_name,region_name,block_entity_id,x,y,z,fields_json) VALUES(?,?,?,?,?,?,?,?,?)",
+            (project_id, key, str(container.get("label", "Контейнер"))[:160],
+             str(container.get("region", ""))[:160], str(container.get("id", ""))[:200],
+             position[0], position[1], position[2], fields_json),
+        )
+        for item in container.get("items", []):
+            item_id = str(item.get("id", ""))[:200]
+            quantity = int(item.get("count", 0))
+            if not item_id or quantity <= 0:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO container_fill_tasks(project_id,container_key,slot,item_id,item_label,item_data,required) VALUES(?,?,?,?,?,?,?)",
+                (project_id, key, int(item.get("slot", 0)), item_id,
+                 str(item.get("label", clean_name(item_id)))[:160],
+                 json.dumps(item.get("nbt", {}), ensure_ascii=False), quantity),
+            )
+    sync_prefill_materials(conn, project_id)
+
+
+def sync_prefill_materials(conn, project_id):
+    demand = {}
+    for task in conn.execute("SELECT * FROM container_fill_tasks WHERE project_id=?", (project_id,)):
+        item_data = json.dumps(json.loads(task['item_data']), sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+        key = (task['item_id'], item_data)
+        entry = demand.setdefault(key, {'label': task['item_label'], 'required': 0, 'filled': 0})
+        entry['required'] += task['required']
+        entry['filled'] += task['filled']
+    existing = {(row['block_id'], row['item_data']): row for row in conn.execute(
+        "SELECT * FROM materials WHERE project_id=? AND scope='prefill'", (project_id,))}
+    for key, entry in demand.items():
+        if key not in existing:
+            conn.execute("INSERT INTO materials(project_id,block_id,label,category,required,delivered,scope,item_data) VALUES(?,?,?,?,?,?,'prefill',?)",
+                         (project_id, key[0], entry['label'], category_for(key[0]), entry['required'], entry['filled'], key[1]))
+    for key, material in existing.items():
+        required = demand.get(key, {}).get('required', 0)
+        conn.execute("UPDATE materials SET required=? WHERE id=?", (required, material['id']))
+        available = max(0, required - material['delivered'])
+        for reservation in conn.execute("SELECT * FROM reservations WHERE material_id=? AND status='active' ORDER BY created_at,id", (material['id'],)).fetchall():
+            outstanding = reservation['quantity'] - reservation['delivered']
+            keep = min(available, outstanding)
+            available -= keep
+            if keep != outstanding:
+                status = 'active' if keep else ('done' if reservation['delivered'] else 'cancelled')
+                conn.execute("UPDATE reservations SET quantity=?,status=? WHERE id=?", (reservation['delivered'] + keep, status, reservation['id']))
+
+
+def material_label(material):
+    return material['label'] + (' (предзаполнение)' if material['scope'] == 'prefill' else '')
+
+
+def atomic_write(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
+    try:
+        with temp.open("xb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def schematic_edit_rules(schematic, rules):
+    available = Counter()
+    for region in schematic["Regions"].values():
+        palette = region["BlockStatePalette"]
+        counts = schematic_editor.np.bincount(schematic_editor.decode(region), minlength=len(palette))
+        for index, state in enumerate(palette):
+            if counts[index]:
+                available[str(state["Name"])] += int(counts[index])
+
+    aliases = {"minecraft:redstone": "minecraft:redstone_wire", "minecraft:string": "minecraft:tripwire"}
+    result = []
+    for rule in rules:
+        remaining = rule["quantity"]
+        sources = sorted(block_id for block_id, count in available.items()
+                         if count and material_id_for(block_id) == rule["source_block_id"])
+        target = aliases.get(rule["target_block_id"], rule["target_block_id"])
+        for source in sources:
+            quantity = min(available[source], remaining)
+            if quantity:
+                result.append({"source": source, "target": target, "quantity": quantity})
+                remaining -= quantity
+            if not remaining:
+                break
+        if remaining:
+            raise ValueError(f"В сохранённой схеме недостаточно блоков «{rule['source_label']}» для этой замены")
+    return result
+
+
+def schematic_container_snapshot(conn, project_id):
+    containers = [dict(row) for row in conn.execute(
+        "SELECT * FROM schematic_containers WHERE project_id=? ORDER BY container_key", (project_id,))]
+    tasks = [dict(row) for row in conn.execute(
+        "SELECT * FROM container_fill_tasks WHERE project_id=? ORDER BY container_key,slot,item_id", (project_id,))]
+    return {"containers": containers, "tasks": tasks}
+
+
+def schematic_container_revision(conn, project_id):
+    encoded = json.dumps(schematic_container_snapshot(conn, project_id), sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def sync_schematic_containers(conn, project_id, data):
+    keep = {str(container.get("key", ""))[:300] for container in data.get("containers", [])}
+    for row in conn.execute("SELECT container_key FROM schematic_containers WHERE project_id=?", (project_id,)).fetchall():
+        if row["container_key"] not in keep:
+            conn.execute("DELETE FROM container_fill_tasks WHERE project_id=? AND container_key=?",
+                         (project_id, row["container_key"]))
+            conn.execute("DELETE FROM schematic_containers WHERE project_id=? AND container_key=?",
+                         (project_id, row["container_key"]))
+    insert_schematic_containers(conn, project_id, data)
+
+
+def restore_schematic_containers(conn, project_id, snapshot):
+    conn.execute("DELETE FROM container_fill_tasks WHERE project_id=?", (project_id,))
+    conn.execute("DELETE FROM schematic_containers WHERE project_id=?", (project_id,))
+    for row in snapshot.get("containers", []):
+        conn.execute("INSERT INTO schematic_containers(project_id,container_key,container_name,region_name,block_entity_id,x,y,z,fields_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (project_id, row["container_key"], row["container_name"], row["region_name"], row["block_entity_id"],
+                      row["x"], row["y"], row["z"], row["fields_json"]))
+    for row in snapshot.get("tasks", []):
+        conn.execute("INSERT INTO container_fill_tasks(id,project_id,container_key,slot,item_id,item_label,item_data,required,filled) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (row["id"], project_id, row["container_key"], row["slot"], row["item_id"], row["item_label"], row["item_data"],
+                      row["required"], row["filled"]))
 
 
 def token_hash(token: str) -> str:
@@ -473,15 +671,15 @@ def record_change(conn, project_id, kind, label, before):
 
 def block_catalog():
     result = {}
-    for key in RU_BLOCKS:
-        if key.startswith('block.minecraft.'):
-            raw = key.removeprefix('block.minecraft.')
-            if not re.fullmatch(r'[a-z0-9_]+', raw):
-                continue
-            block_id = material_id_for('minecraft:' + raw)
-            if not block_id or block_id in {'minecraft:air', 'minecraft:cave_air', 'minecraft:void_air'}:
-                continue
-            result[block_id] = {'block_id': block_id, 'label': clean_name(block_id), 'category': category_for(block_id)}
+    raw_names = {key.removeprefix('minecraft:') for key in schematic_editor.BLOCKS if key.startswith('minecraft:')}
+    raw_names.update(key.removeprefix('block.minecraft.') for key in RU_BLOCKS if key.startswith('block.minecraft.'))
+    for raw in sorted(raw_names):
+        if not re.fullmatch(r'[a-z0-9_]+', raw):
+            continue
+        block_id = material_id_for('minecraft:' + raw)
+        if not block_id or block_id in {'minecraft:air', 'minecraft:cave_air', 'minecraft:void_air'}:
+            continue
+        result[block_id] = {'block_id': block_id, 'label': clean_name(block_id), 'category': category_for(block_id)}
     return result
 
 
@@ -492,8 +690,10 @@ def replacement_plan(conn, project_id, rules):
     if not isinstance(rules, list) or not 1 <= len(rules) <= 64:
         raise ValueError('Добавьте от 1 до 64 замен')
     snapshot = inventory_snapshot(conn, project_id)
-    current = {m['block_id']: dict(m) for m in snapshot['materials']}
-    by_id = {m['id']: m for m in snapshot['materials']}
+    build_ids = {row[0] for row in conn.execute("SELECT id FROM materials WHERE project_id=? AND scope='build'", (project_id,))}
+    build_materials = [m for m in snapshot['materials'] if m['id'] in build_ids]
+    current = {m['block_id']: dict(m) for m in build_materials}
+    by_id = {m['id']: m for m in build_materials}
     deltas, outgoing, incoming, normalized = Counter(), Counter(), Counter(), []
     for rule in rules:
         if not isinstance(rule, dict):
@@ -532,12 +732,12 @@ def replacement_plan(conn, project_id, rules):
                         'before_required': old['required'], 'after_required': new_required, 'delivered': old['delivered'],
                         'before_reserved': reserved, 'after_reserved': new_reserved, 'released': reserved - new_reserved,
                         'surplus': max(0, old['delivered'] - new_required), 'delta': delta})
-    after_required = sum(m['required'] for m in snapshot['materials'])
-    counted = sum(min(m['required'], m['delivered']) for m in snapshot['materials'])
+    after_required = sum(m['required'] for m in build_materials)
+    counted = sum(min(m['required'], m['delivered']) for m in build_materials)
     counted += sum(min(c['after_required'], c['delivered']) - min(c['before_required'], c['delivered']) for c in changes)
     return {'revision': inventory_revision(snapshot), 'rules': normalized, 'changes': changes,
             'total_required': after_required, 'counted_after': counted, 'released': sum(c['released'] for c in changes),
-            'surplus_after': sum(max(0, m['delivered']-m['required']) for m in snapshot['materials']) +
+            'surplus_after': sum(max(0, m['delivered']-m['required']) for m in build_materials) +
                             sum(c['surplus']-max(0,c['delivered']-c['before_required']) for c in changes)}
 
 
@@ -578,7 +778,7 @@ class App(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/api/health":
                 return self.json_response({"ok": True})
-            if parsed.path in {"/assets/editor.js", "/assets/editor.css", "/assets/schematic3d.js", "/assets/schematic3d.js.LEGAL.txt", "/assets/app.js", "/assets/app.css", "/assets/chest-ui.js", "/assets/chests3d.js", "/assets/chests.css", "/assets/chests3d.js.LEGAL.txt", "/assets/three-LICENSE.txt", "/assets/ui.js", "/assets/ui-icons.svg", "/assets/lucide-LICENSE.txt", "/assets/ui-icons-source.json"}:
+            if parsed.path in {"/assets/prefill-guide.js", "/assets/editor.js", "/assets/editor.css", "/assets/schematic3d.js", "/assets/schematic3d.js.LEGAL.txt", "/assets/app.js", "/assets/app.css", "/assets/chest-ui.js", "/assets/chests3d.js", "/assets/chests.css", "/assets/chests3d.js.LEGAL.txt", "/assets/three-LICENSE.txt", "/assets/ui.js", "/assets/ui-icons.svg", "/assets/lucide-LICENSE.txt", "/assets/ui-icons-source.json"}:
                 path = BASE_DIR / "static" / Path(parsed.path).name
                 body = path.read_bytes()
                 self.send_response(200)
@@ -628,6 +828,27 @@ class App(BaseHTTPRequestHandler):
                 return self.wfile.write(body)
             if parsed.path == "/api/projects":
                 return self.json_response({"projects": []})
+            if parsed.path == "/api/schematic-source":
+                project_id = parse_qs(parsed.query).get("project", [""])[0]
+                with db() as conn:
+                    project = conn.execute("SELECT id FROM projects WHERE id=?", (project_id,)).fetchone()
+                    if not project:
+                        project = conn.execute("SELECT id FROM projects WHERE short_code=?", (project_id.upper(),)).fetchone()
+                    if not project:
+                        return self.error_json("Сбор не найден", 404)
+                    project_id = project["id"]
+                    require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+                path = SCHEMATIC_DIR / (project_id + ".litematic")
+                if not path.is_file():
+                    return self.error_json("Исходная схема ещё не прикреплена", 404)
+                body = path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Disposition", "attachment; filename=schematic.litematic")
+                self.send_header("Cache-Control", "private, no-store")
+                self.end_headers()
+                return self.wfile.write(body)
             if parsed.path == "/api/state":
                 project_id = parse_qs(parsed.query).get("project", [""])[0]
                 return self.project_state(project_id)
@@ -679,6 +900,7 @@ class App(BaseHTTPRequestHandler):
                 "/api/projects": self.create_project,
                 "/api/schematic-preview": self.schematic_preview,
                 "/api/schematic-export": self.schematic_export,
+                "/api/schematic-source": self.schematic_source_upload,
                 "/api/join": self.join_project,
                 "/api/reserve": self.reserve,
                 "/api/deliver": self.deliver,
@@ -692,6 +914,9 @@ class App(BaseHTTPRequestHandler):
                 "/api/chest": self.chest_edit,
                 "/api/chest-fill": self.chest_fill,
                 "/api/chest-transfer": self.chest_transfer,
+                "/api/container-fill": self.container_fill_update,
+                "/api/close": self.close_collection,
+                "/api/share-key": self.create_share_key,
             }
             handler = handlers.get(parsed.path)
             if not handler:
@@ -704,6 +929,73 @@ class App(BaseHTTPRequestHandler):
         except Exception as exc:
             traceback.print_exc()
             self.error_json("Не удалось выполнить действие", 500)
+
+    def container_fill_update(self):
+        data = self.body_json()
+        project_id = str(data.get("project_id", ""))
+        task_id = int(data.get("task_id", 0))
+        filled = int(data.get("filled", -1))
+        if filled < 0:
+            raise ValueError("Укажите количество от нуля")
+        with DB_LOCK, db() as conn:
+            require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, project_id)
+            task = conn.execute(
+                "SELECT * FROM container_fill_tasks WHERE id=? AND project_id=?", (task_id, project_id)
+            ).fetchone()
+            if not task:
+                raise ValueError("Задание заполнения не найдено")
+            if filled > task["required"]:
+                raise ValueError(f"В этом слоте нужно не больше {task['required']}")
+            conn.execute("UPDATE container_fill_tasks SET filled=? WHERE id=?", (filled, task_id))
+            result = dict(task)
+            result["filled"] = filled
+        self.json_response({"task": result})
+
+    def schematic_source_upload(self):
+        if not EDITOR_SLOTS.acquire(blocking=False):
+            return self.error_json("Редактор занят. Повторите через несколько секунд", 429)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_UPLOAD + 1_000_000:
+                raise ValueError("Файл должен быть не больше 40 МБ")
+            raw = self.rfile.read(length)
+            message = BytesParser(policy=policy.default).parsebytes(
+                f"Content-Type: {self.headers.get('Content-Type', '')}\r\nMIME-Version: 1.0\r\n\r\n".encode() + raw)
+            if not message.is_multipart():
+                raise ValueError("Выберите файл .litematic")
+            project_id, payload, filename = "", None, ""
+            for part in message.iter_parts():
+                name = part.get_param("name", header="content-disposition")
+                if name == "project_id":
+                    project_id = (part.get_payload(decode=True) or b"").decode("utf-8", "replace")
+                elif name == "file":
+                    payload = part.get_payload(decode=True)
+                    filename = Path(part.get_filename() or "").name[:180]
+            if not payload or len(payload) > MAX_UPLOAD or not filename.lower().endswith(".litematic"):
+                raise ValueError("Выберите .litematic размером до 40 МБ")
+            schematic = schematic_editor.read_schematic(payload)
+            data = schematic_editor.preview(schematic, clean_name)
+            with DB_LOCK, db() as conn:
+                project = conn.execute("SELECT id FROM projects WHERE id=?", (project_id,)).fetchone()
+                if not project:
+                    project = conn.execute("SELECT id FROM projects WHERE short_code=?", (project_id.upper(),)).fetchone()
+                if not project:
+                    raise ValueError("Сбор не найден")
+                project_id = project["id"]
+                require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+                require_project_open(conn, project_id)
+                path = SCHEMATIC_DIR / (project_id + ".litematic")
+                if path.exists():
+                    return self.error_json("В проекте уже сохранена исходная схема", 409)
+                SCHEMATIC_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = SCHEMATIC_DIR / (project_id + ".upload")
+                tmp.write_bytes(payload)
+                tmp.replace(path)
+                insert_schematic_containers(conn, project_id, data)
+            self.json_response({"ok": True, "containers": len(data.get("containers", []))})
+        finally:
+            EDITOR_SLOTS.release()
 
     def schematic_request(self):
         length = int(self.headers.get('Content-Length', '0'))
@@ -792,19 +1084,27 @@ class App(BaseHTTPRequestHandler):
             with temp.open("wb") as target:
                 target.write(upload[1])
             counts = parse_litematic(temp)
+            schematic_data = schematic_editor.preview(schematic_editor.read_schematic(upload[1]), clean_name)
         finally:
             temp.unlink(missing_ok=True)
-        share_key = secrets.token_urlsafe(32)
+        share_key = secrets.token_urlsafe(16)
         project_id = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")[:8]
+        SCHEMATIC_DIR.mkdir(parents=True, exist_ok=True)
+        source_path = SCHEMATIC_DIR / (project_id + ".litematic")
+        source_tmp = SCHEMATIC_DIR / (project_id + ".upload")
+        source_tmp.write_bytes(upload[1])
+        source_tmp.replace(source_path)
         now = int(time.time())
         with DB_LOCK, db() as conn:
-            conn.execute("INSERT INTO projects(id,title,filename,total_blocks,created_at,key_hash) VALUES(?,?,?,?,?,?)", (project_id, title, filename, sum(counts.values()), now, token_hash(share_key)))
+            short_code = new_short_code(conn)
+            conn.execute("INSERT INTO projects(id,title,filename,total_blocks,created_at,key_hash,short_code) VALUES(?,?,?,?,?,?,?)", (project_id, title, filename, sum(counts.values()), now, token_hash(share_key), short_code))
+            insert_schematic_containers(conn, project_id, schematic_data)
             conn.executemany(
                 "INSERT INTO materials(project_id, block_id, label, category, required) VALUES(?,?,?,?,?)",
                 [(project_id, block_id, clean_name(block_id), category_for(block_id), qty) for block_id, qty in counts.most_common()],
             )
             add_activity(conn, project_id, None, f"Создан проект «{title}»")
-        self.json_response({"project_id": project_id, "share_key": share_key}, 201)
+        self.json_response({"project_id": project_id, "short_code": short_code, "share_key": share_key}, 201)
 
     def join_project(self) -> None:
         data = self.body_json()
@@ -815,6 +1115,7 @@ class App(BaseHTTPRequestHandler):
         participant_id, token = secrets.token_urlsafe(9), secrets.token_urlsafe(24)
         with DB_LOCK, db() as conn:
             require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, project_id)
             if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 raise ValueError("Проект не найден")
             conn.execute(
@@ -832,6 +1133,7 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("Количество должно быть больше нуля")
         with DB_LOCK, db() as conn:
             require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, project_id)
             person = actor(conn, project_id, str(data["participant_id"]), str(data["token"]))
             material = conn.execute("SELECT * FROM materials WHERE id=? AND project_id=?", (material_id, project_id)).fetchone()
             if not material:
@@ -849,8 +1151,8 @@ class App(BaseHTTPRequestHandler):
                 "INSERT INTO reservations VALUES(?,?,?,?,?,?,?,?)",
                 (reservation_id, project_id, material_id, person["id"], quantity, 0, "active", int(time.time())),
             )
-            add_activity(conn, project_id, person["id"], f"{person['nickname']} взял {quantity} × {material['label']}")
-            change_id = record_change(conn, project_id, "reserve", f"Взято: {quantity} × {material['label']}", before)
+            add_activity(conn, project_id, person["id"], f"{person['nickname']} взял {quantity} × {material_label(material)}")
+            change_id = record_change(conn, project_id, "reserve", f"Взято: {quantity} × {material_label(material)}", before)
         self.json_response({"ok": True, "change_id": change_id}, 201)
 
     def deliver(self) -> None:
@@ -863,6 +1165,7 @@ class App(BaseHTTPRequestHandler):
             if not reservation:
                 raise PermissionError("Сбор недоступен")
             require_access(conn, reservation["project_id"], self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, reservation["project_id"])
             person = actor(conn, reservation["project_id"], str(data["participant_id"]), str(data["token"]))
             outstanding = reservation["quantity"] - reservation["delivered"]
             if reservation["status"] != "active" or quantity > outstanding:
@@ -875,8 +1178,8 @@ class App(BaseHTTPRequestHandler):
             conn.execute("UPDATE materials SET delivered=delivered+? WHERE id=?", (quantity, material["id"]))
             owner = conn.execute("SELECT nickname FROM participants WHERE id=?", (reservation["participant_id"],)).fetchone()
             on_behalf = f" (за {owner['nickname']})" if reservation["participant_id"] != person["id"] else ""
-            add_activity(conn, reservation["project_id"], person["id"], f"{person['nickname']} сдал {quantity} × {material['label']}{on_behalf}")
-            change_id = record_change(conn, reservation["project_id"], "deliver", f"Сдано: {quantity} × {material['label']}", before)
+            add_activity(conn, reservation["project_id"], person["id"], f"{person['nickname']} сдал {quantity} × {material_label(material)}{on_behalf}")
+            change_id = record_change(conn, reservation["project_id"], "deliver", f"Сдано: {quantity} × {material_label(material)}", before)
         self.json_response({"ok": True, "change_id": change_id})
 
     def cancel_reservation(self) -> None:
@@ -886,15 +1189,42 @@ class App(BaseHTTPRequestHandler):
             if not reservation:
                 raise PermissionError("Сбор недоступен")
             require_access(conn, reservation["project_id"], self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, reservation["project_id"])
             person = actor(conn, reservation["project_id"], str(data["participant_id"]), str(data["token"]))
             if reservation["status"] != "active":
                 raise ValueError("Резерв уже закрыт")
-            material = conn.execute("SELECT label FROM materials WHERE id=?", (reservation["material_id"],)).fetchone()
+            material = conn.execute("SELECT * FROM materials WHERE id=?", (reservation["material_id"],)).fetchone()
             before = inventory_snapshot(conn, reservation["project_id"])
             conn.execute("UPDATE reservations SET status='cancelled' WHERE id=?", (reservation["id"],))
-            add_activity(conn, reservation["project_id"], person["id"], f"{person['nickname']} освободил резерв: {material['label']}")
-            change_id = record_change(conn, reservation["project_id"], "cancel", f"Освобождён резерв: {material['label']}", before)
+            add_activity(conn, reservation["project_id"], person["id"], f"{person['nickname']} освободил резерв: {material_label(material)}")
+            change_id = record_change(conn, reservation["project_id"], "cancel", f"Освобождён резерв: {material_label(material)}", before)
         self.json_response({"ok": True, "change_id": change_id})
+
+    def create_share_key(self):
+        data = self.body_json()
+        project_id = str(data.get("project_id", ""))
+        with DB_LOCK, db() as conn:
+            require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            share_key = secrets.token_urlsafe(16)
+            conn.execute(
+                "INSERT INTO project_share_keys(project_id,key_hash,created_at) VALUES(?,?,?)",
+                (project_id, token_hash(share_key), int(time.time())),
+            )
+        self.json_response({"share_key": share_key})
+
+    def close_collection(self):
+        data = self.body_json()
+        project_id = str(data.get("project_id", ""))
+        is_closed = data.get("is_closed")
+        if not isinstance(is_closed, bool):
+            raise ValueError("Укажите состояние сбора")
+        with DB_LOCK, db() as conn:
+            require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            current = conn.execute("SELECT is_closed FROM projects WHERE id=?", (project_id,)).fetchone()
+            if bool(current["is_closed"]) != is_closed:
+                conn.execute("UPDATE projects SET is_closed=? WHERE id=?", (int(is_closed), project_id))
+                add_activity(conn, project_id, None, "Сбор закрыт" if is_closed else "Сбор снова открыт")
+        self.json_response({"ok": True, "is_closed": is_closed})
 
     def settings(self):
         data = self.body_json()
@@ -905,6 +1235,7 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("Укажите название сбора")
         with DB_LOCK, db() as conn:
             require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, project_id)
             conn.execute("UPDATE projects SET title=?,notes=? WHERE id=?", (title, notes, project_id))
         self.json_response({"ok": True})
 
@@ -916,6 +1247,7 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("Имя должно содержать минимум 2 символа")
         with DB_LOCK, db() as conn:
             require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, project_id)
             person = actor(conn, project_id, str(data.get("participant_id", "")), str(data.get("token", "")))
             conn.execute("UPDATE participants SET nickname=? WHERE id=?", (nickname, person["id"]))
         self.json_response({"ok": True})
@@ -928,6 +1260,7 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("Количество должно быть больше нуля")
         with DB_LOCK, db() as conn:
             require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            require_project_open(conn, project_id)
             person = actor(conn, project_id, str(data.get("participant_id", "")), str(data.get("token", "")))
             material = conn.execute("SELECT * FROM materials WHERE id=? AND project_id=?", (int(data["material_id"]), project_id)).fetchone()
             if not material:
@@ -939,8 +1272,8 @@ class App(BaseHTTPRequestHandler):
             before = inventory_snapshot(conn, project_id)
             conn.execute("INSERT INTO reservations VALUES(?,?,?,?,?,?,?,?)", (secrets.token_urlsafe(9), project_id, material["id"], person["id"], quantity, quantity, "done", int(time.time())))
             conn.execute("UPDATE materials SET delivered=delivered+? WHERE id=?", (quantity, material["id"]))
-            add_activity(conn, project_id, person["id"], f"{person['nickname']} сдал {quantity} × {material['label']}")
-            change_id = record_change(conn, project_id, "collect", f"Сдано: {quantity} × {material['label']}", before)
+            add_activity(conn, project_id, person["id"], f"{person['nickname']} сдал {quantity} × {material_label(material)}")
+            change_id = record_change(conn, project_id, "collect", f"Сдано: {quantity} × {material_label(material)}", before)
         self.json_response({"ok": True, "change_id": change_id})
 
     def replace_preview(self):
@@ -954,71 +1287,138 @@ class App(BaseHTTPRequestHandler):
     def replace_materials(self):
         data = self.body_json()
         project_id = str(data.get('project_id', ''))
-        with DB_LOCK, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            require_access(conn, project_id, self.headers.get('X-Collection-Key', ''))
-            person = actor(conn, project_id, str(data.get('participant_id', '')), str(data.get('token', '')))
-            plan = replacement_plan(conn, project_id, data.get('rules'))
-            if not secrets.compare_digest(plan['revision'], str(data.get('revision', ''))):
-                raise ValueError('Команда уже изменила ресурсы. Обновите предварительный расчёт.')
-            before = inventory_snapshot(conn, project_id)
-            for change in plan['changes']:
-                material = conn.execute('SELECT id FROM materials WHERE project_id=? AND block_id=?', (project_id, change['block_id'])).fetchone()
-                if material:
-                    material_id = material['id']
-                    conn.execute('UPDATE materials SET required=? WHERE id=?', (change['after_required'], material_id))
-                else:
-                    material_id = conn.execute('INSERT INTO materials(project_id,block_id,label,category,required) VALUES(?,?,?,?,?)',
-                        (project_id, change['block_id'], clean_name(change['block_id']), category_for(change['block_id']), change['after_required'])).lastrowid
-                release = change['released']
-                for reservation in conn.execute("SELECT * FROM reservations WHERE material_id=? AND status='active' ORDER BY created_at DESC,id DESC", (material_id,)).fetchall():
-                    if release <= 0:
-                        break
-                    outstanding = reservation['quantity'] - reservation['delivered']
-                    drop = min(release, outstanding)
-                    keep = outstanding - drop
-                    status = 'active' if keep else ('done' if reservation['delivered'] else 'cancelled')
-                    conn.execute('UPDATE reservations SET quantity=?,status=? WHERE id=?', (reservation['delivered'] + keep, status, reservation['id']))
-                    release -= drop
-            conn.execute('UPDATE projects SET total_blocks=(SELECT SUM(required) FROM materials WHERE project_id=?) WHERE id=?', (project_id, project_id))
-            label = 'Замена: ' + '; '.join(f"{r['source_label']} → {r['target_label']} × {r['quantity']}" for r in plan['rules'])
-            add_activity(conn, project_id, person['id'], f"{person['nickname']}: {label}")
-            change_id = record_change(conn, project_id, 'replace', label, before)
-        self.json_response({'ok': True, 'change_id': change_id})
+        source_path = SCHEMATIC_DIR / (project_id + '.litematic')
+        source_original = None
+        source_updated = None
+        source_swapped = False
+        backup_path = None
+        try:
+            with DB_LOCK, db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                require_access(conn, project_id, self.headers.get('X-Collection-Key', ''))
+                require_project_open(conn, project_id)
+                person = actor(conn, project_id, str(data.get('participant_id', '')), str(data.get('token', '')))
+                plan = replacement_plan(conn, project_id, data.get('rules'))
+                if not secrets.compare_digest(plan['revision'], str(data.get('revision', ''))):
+                    raise ValueError('Команда уже изменила ресурсы. Обновите предварительный расчёт.')
+
+                container_before = None
+                edited_schematic_data = None
+                if source_path.is_file():
+                    source_original = source_path.read_bytes()
+                    schematic = schematic_editor.read_schematic(source_original)
+                    editor_rules = schematic_edit_rules(schematic, plan['rules'])
+                    schematic_editor.edit_schematic(schematic, {'rules': editor_rules})
+                    edited_schematic_data = schematic_editor.preview(schematic, clean_name)
+                    source_updated = schematic_editor.write_schematic(schematic)
+                    container_before = schematic_container_snapshot(conn, project_id)
+
+                before = inventory_snapshot(conn, project_id)
+                for change in plan['changes']:
+                    material = conn.execute("SELECT id FROM materials WHERE project_id=? AND block_id=? AND scope='build'", (project_id, change['block_id'])).fetchone()
+                    if material:
+                        material_id = material['id']
+                        conn.execute('UPDATE materials SET required=? WHERE id=?', (change['after_required'], material_id))
+                    else:
+                        material_id = conn.execute('INSERT INTO materials(project_id,block_id,label,category,required) VALUES(?,?,?,?,?)',
+                            (project_id, change['block_id'], clean_name(change['block_id']), category_for(change['block_id']), change['after_required'])).lastrowid
+                    release = change['released']
+                    for reservation in conn.execute("SELECT * FROM reservations WHERE material_id=? AND status='active' ORDER BY created_at DESC,id DESC", (material_id,)).fetchall():
+                        if release <= 0:
+                            break
+                        outstanding = reservation['quantity'] - reservation['delivered']
+                        drop = min(release, outstanding)
+                        keep = outstanding - drop
+                        status = 'active' if keep else ('done' if reservation['delivered'] else 'cancelled')
+                        conn.execute('UPDATE reservations SET quantity=?,status=? WHERE id=?', (reservation['delivered'] + keep, status, reservation['id']))
+                        release -= drop
+                conn.execute("UPDATE projects SET total_blocks=(SELECT SUM(required) FROM materials WHERE project_id=? AND scope='build') WHERE id=?", (project_id, project_id))
+                label = 'Замена: ' + '; '.join(f"{r['source_label']} → {r['target_label']} × {r['quantity']}" for r in plan['rules'])
+                add_activity(conn, project_id, person['id'], f"{person['nickname']}: {label}")
+                change_id = record_change(conn, project_id, 'replace', label, before)
+
+                if source_updated is not None:
+                    backup_name = f'{project_id}-{change_id}.litematic'
+                    backup_path = SCHEMATIC_DIR / 'history' / backup_name
+                    atomic_write(backup_path, source_original)
+                    atomic_write(source_path, source_updated)
+                    source_swapped = True
+                    sync_schematic_containers(conn, project_id, edited_schematic_data)
+                    change_payload = json.loads(conn.execute('SELECT payload FROM resource_changes WHERE id=?', (change_id,)).fetchone()['payload'])
+                    change_payload['schematic_backup'] = backup_name
+                    change_payload['schematic_containers_before'] = container_before
+                    change_payload['schematic_containers_after_revision'] = schematic_container_revision(conn, project_id)
+                    change_payload['after_revision'] = inventory_revision(inventory_snapshot(conn, project_id))
+                    conn.execute('UPDATE resource_changes SET payload=? WHERE id=?',
+                                 (json.dumps(change_payload, ensure_ascii=False), change_id))
+        except Exception:
+            if source_swapped and source_original is not None:
+                atomic_write(source_path, source_original)
+            if backup_path is not None:
+                backup_path.unlink(missing_ok=True)
+            raise
+        self.json_response({'ok': True, 'change_id': change_id, 'schematic_saved': source_updated is not None,
+                            'schematic_changed': sum(rule['quantity'] for rule in plan['rules']) if source_updated is not None else 0})
 
     def undo_change(self):
         data = self.body_json()
         project_id = str(data.get('project_id', ''))
-        with DB_LOCK, db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            require_access(conn, project_id, self.headers.get('X-Collection-Key', ''))
-            person = actor(conn, project_id, str(data.get('participant_id', '')), str(data.get('token', '')))
-            change = conn.execute('SELECT * FROM resource_changes WHERE id=? AND project_id=?', (int(data.get('change_id', 0)), project_id)).fetchone()
-            if not change or change['undone']:
-                raise ValueError('Это действие уже отменено или недоступно')
-            payload = json.loads(change['payload'])
-            current = inventory_snapshot(conn, project_id)
-            if not secrets.compare_digest(payload['after_revision'], inventory_revision(current)):
-                raise ValueError('Отмена недоступна: после этого ресурсы изменились. Новые действия команды сохранены.')
-            before = payload['before']
-            before_ids = {m['id'] for m in before['materials']}
-            for material in current['materials']:
-                if material['id'] not in before_ids:
-                    conn.execute('UPDATE materials SET required=0,delivered=0,placed=0 WHERE id=? AND project_id=?', (material['id'], project_id))
-            for material in before['materials']:
-                conn.execute('UPDATE materials SET required=?,delivered=?,placed=? WHERE id=? AND project_id=?',
-                    (material['required'], material['delivered'], material['placed'], material['id'], project_id))
-            old_reservations = {r['id'] for r in before['reservations']}
-            for reservation in current['reservations']:
-                if reservation['id'] not in old_reservations:
-                    conn.execute("UPDATE reservations SET delivered=0,status='cancelled' WHERE id=? AND project_id=?", (reservation['id'], project_id))
-            for reservation in before['reservations']:
-                conn.execute('UPDATE reservations SET quantity=?,delivered=?,status=? WHERE id=? AND project_id=?',
-                    (reservation['quantity'], reservation['delivered'], reservation['status'], reservation['id'], project_id))
-            conn.execute('UPDATE projects SET total_blocks=(SELECT SUM(required) FROM materials WHERE project_id=?) WHERE id=?', (project_id, project_id))
-            restore_warehouse(conn, project_id, before)
-            conn.execute('UPDATE resource_changes SET undone=1 WHERE id=?', (change['id'],))
-            add_activity(conn, project_id, person['id'], f"{person['nickname']} отменил действие «{change['label']}»")
+        schematic_path = SCHEMATIC_DIR / (project_id + '.litematic')
+        schematic_current = None
+        schematic_swapped = False
+        try:
+            with DB_LOCK, db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                require_access(conn, project_id, self.headers.get('X-Collection-Key', ''))
+                require_project_open(conn, project_id)
+                person = actor(conn, project_id, str(data.get('participant_id', '')), str(data.get('token', '')))
+                change = conn.execute('SELECT * FROM resource_changes WHERE id=? AND project_id=?', (int(data.get('change_id', 0)), project_id)).fetchone()
+                if not change or change['undone']:
+                    raise ValueError('Это действие уже отменено или недоступно')
+                payload = json.loads(change['payload'])
+                current = inventory_snapshot(conn, project_id)
+                if not secrets.compare_digest(payload['after_revision'], inventory_revision(current)):
+                    raise ValueError('Отмена недоступна: после этого ресурсы изменились. Новые действия команды сохранены.')
+                containers_revision = payload.get('schematic_containers_after_revision')
+                if containers_revision and not secrets.compare_digest(containers_revision, schematic_container_revision(conn, project_id)):
+                    raise ValueError('Отмена недоступна: после замены изменились данные контейнеров схемы.')
+                schematic_backup = payload.get('schematic_backup')
+                schematic_original = None
+                if schematic_backup:
+                    if Path(schematic_backup).name != schematic_backup or not schematic_backup.startswith(project_id + '-'):
+                        raise ValueError('Не удалось проверить резервную копию схемы для отмены')
+                    backup_path = SCHEMATIC_DIR / 'history' / schematic_backup
+                    if not backup_path.is_file():
+                        raise ValueError('Не удалось восстановить схему: резервная копия не найдена')
+                    schematic_original = backup_path.read_bytes()
+                    schematic_current = schematic_path.read_bytes()
+                before = payload['before']
+                before_ids = {m['id'] for m in before['materials']}
+                for material in current['materials']:
+                    if material['id'] not in before_ids:
+                        conn.execute('UPDATE materials SET required=0,delivered=0,placed=0 WHERE id=? AND project_id=?', (material['id'], project_id))
+                for material in before['materials']:
+                    conn.execute('UPDATE materials SET required=?,delivered=?,placed=? WHERE id=? AND project_id=?',
+                        (material['required'], material['delivered'], material['placed'], material['id'], project_id))
+                old_reservations = {r['id'] for r in before['reservations']}
+                for reservation in current['reservations']:
+                    if reservation['id'] not in old_reservations:
+                        conn.execute("UPDATE reservations SET delivered=0,status='cancelled' WHERE id=? AND project_id=?", (reservation['id'], project_id))
+                for reservation in before['reservations']:
+                    conn.execute('UPDATE reservations SET quantity=?,delivered=?,status=? WHERE id=? AND project_id=?',
+                        (reservation['quantity'], reservation['delivered'], reservation['status'], reservation['id'], project_id))
+                conn.execute("UPDATE projects SET total_blocks=(SELECT SUM(required) FROM materials WHERE project_id=? AND scope='build') WHERE id=?", (project_id, project_id))
+                restore_warehouse(conn, project_id, before)
+                if schematic_original is not None:
+                    atomic_write(schematic_path, schematic_original)
+                    schematic_swapped = True
+                    restore_schematic_containers(conn, project_id, payload.get('schematic_containers_before', {}))
+                conn.execute('UPDATE resource_changes SET undone=1 WHERE id=?', (change['id'],))
+                add_activity(conn, project_id, person['id'], f"{person['nickname']} отменил действие «{change['label']}»")
+        except Exception:
+            if schematic_swapped and schematic_current is not None:
+                atomic_write(schematic_path, schematic_current)
+            raise
         self.json_response({'ok': True})
 
     def chest_edit(self):
@@ -1026,6 +1426,7 @@ class App(BaseHTTPRequestHandler):
         with DB_LOCK,db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             require_access(conn,project_id,self.headers.get('X-Collection-Key',''))
+            require_project_open(conn, project_id)
             person=actor(conn,project_id,str(data.get('participant_id','')),str(data.get('token','')))
             require_warehouse_revision(conn,project_id,data.get('revision'))
             before=inventory_snapshot(conn,project_id)
@@ -1069,10 +1470,11 @@ class App(BaseHTTPRequestHandler):
         with DB_LOCK,db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             require_access(conn,project_id,self.headers.get('X-Collection-Key',''))
+            require_project_open(conn, project_id)
             person=actor(conn,project_id,str(data.get('participant_id','')),str(data.get('token','')))
             require_warehouse_revision(conn,project_id,data.get('revision'))
             chest=require_chest(conn,project_id,str(data.get('chest_id','')))
-            material=conn.execute('SELECT * FROM materials WHERE project_id=? AND id=?',(project_id,data.get('material_id'))).fetchone()
+            material=conn.execute("SELECT * FROM materials WHERE project_id=? AND id=? AND scope='build'",(project_id,data.get('material_id'))).fetchone()
             if not material:raise ValueError('Материал не найден в сборе')
             quantity=integer(data.get('quantity'),1,3456,'Количество')
             slot=data.get('slot');mode=data.get('mode','allocate')
@@ -1106,6 +1508,7 @@ class App(BaseHTTPRequestHandler):
         with DB_LOCK,db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             require_access(conn,project_id,self.headers.get('X-Collection-Key',''))
+            require_project_open(conn, project_id)
             person=actor(conn,project_id,str(data.get('participant_id','')),str(data.get('token','')))
             require_warehouse_revision(conn,project_id,data.get('revision'))
             source=require_chest(conn,project_id,str(data.get('chest_id','')))
@@ -1143,20 +1546,27 @@ class App(BaseHTTPRequestHandler):
     def project_state(self, project_id: str) -> None:
         with db() as conn:
             conn.execute('BEGIN')
-            require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
             project = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
             if not project:
-                return self.error_json("Проект не найден", 404)
+                project = conn.execute("SELECT * FROM projects WHERE short_code=?", (project_id.upper(),)).fetchone()
+            if not project:
+                require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
+            project_id = project["id"]
+            require_access(conn, project_id, self.headers.get("X-Collection-Key", ""))
             materials = [dict(row) for row in conn.execute("""
                 SELECT m.*, COALESCE(SUM(CASE WHEN r.status='active' THEN r.quantity-r.delivered ELSE 0 END),0) reserved
                 FROM materials m LEFT JOIN reservations r ON r.material_id=m.id
                 WHERE m.project_id=? AND (m.required>0 OR m.delivered>0) GROUP BY m.id ORDER BY m.required DESC, m.label
             """, (project_id,)).fetchall()]
             for material in materials:
+                material['stack_size'] = ITEM_STACK_SIZES.get(material['block_id'], stack_limit(material['block_id']))
+            prefill_materials = [material for material in materials if material['scope'] == 'prefill']
+            materials = [material for material in materials if material['scope'] == 'build']
+            for material in materials:
                 if material['block_id'].split(':', 1)[-1] in FLOWER_BLOCKS:
                     material['category'] = "Природные блоки"
             reservations = [dict(row) for row in conn.execute("""
-                SELECT r.*, p.nickname, m.label, m.block_id
+                SELECT r.*, p.nickname, m.label, m.block_id, m.scope, m.item_data
                 FROM reservations r JOIN participants p ON p.id=r.participant_id JOIN materials m ON m.id=r.material_id
                 WHERE r.project_id=? ORDER BY CASE r.status WHEN 'active' THEN 0 ELSE 1 END, r.created_at DESC
             """, (project_id,)).fetchall()]
@@ -1174,14 +1584,28 @@ class App(BaseHTTPRequestHandler):
                     person["contribution"] * 100 / total_contribution, 1
                 ) if total_contribution else 0
             warehouse = warehouse_data(conn, project_id)
+            containers = [dict(row) for row in conn.execute(
+                "SELECT * FROM schematic_containers WHERE project_id=? ORDER BY region_name,container_key", (project_id,)
+            ).fetchall()]
+            container_fill = [dict(row) for row in conn.execute(
+                "SELECT * FROM container_fill_tasks WHERE project_id=? ORDER BY container_key,slot", (project_id,)
+            ).fetchall()]
             current_revision = inventory_revision(inventory_snapshot(conn, project_id))
+            current_containers_revision = schematic_container_revision(conn, project_id)
             changes = []
             for change in conn.execute("SELECT * FROM resource_changes WHERE project_id=? ORDER BY id DESC LIMIT 15", (project_id,)):
                 payload = json.loads(change['payload'])
+                containers_unchanged = not payload.get('schematic_containers_after_revision') or secrets.compare_digest(
+                    payload['schematic_containers_after_revision'], current_containers_revision)
                 changes.append({'id': change['id'], 'kind': change['kind'], 'label': change['label'], 'created_at': change['created_at'],
-                                'undone': bool(change['undone']), 'can_undo': not change['undone'] and secrets.compare_digest(payload['after_revision'], current_revision)})
+                                'undone': bool(change['undone']), 'can_undo': not change['undone'] and containers_unchanged and secrets.compare_digest(payload['after_revision'], current_revision)})
         public_project = {k: v for k, v in dict(project).items() if k != "key_hash"}
-        self.json_response({"project": public_project, "materials": materials, "reservations": reservations, "activity": activity, "people": people, "changes": changes, "warehouse": warehouse})
+        public_project["is_closed"] = bool(public_project["is_closed"])
+        schematic_path = SCHEMATIC_DIR / (project_id + '.litematic')
+        public_project["has_schematic"] = schematic_path.is_file()
+        schematic_stat = schematic_path.stat() if public_project["has_schematic"] else None
+        public_project['schematic_version'] = f'{schematic_stat.st_mtime_ns}:{schematic_stat.st_size}' if schematic_stat else ''
+        self.json_response({"project": public_project, "materials": materials, "prefill_materials": prefill_materials, "reservations": reservations, "activity": activity, "people": people, "changes": changes, "warehouse": warehouse, "containers": containers, "container_fill": container_fill})
 
 
 class PlannerServer(ThreadingHTTPServer):

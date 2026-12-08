@@ -4,6 +4,7 @@ const schematicEditor = {
   file: null, original: null, preview: null, rules: [], metadata: {}, region: '',
   preserve: true, before: false, pendingRules: null, busy: false, request: 0,
   dirty: false, scene: null, catalog: null, filterRegion: -1, layer: Infinity, material: '',
+  projectId: null, loadingProject: null, sourcePersisted: false,
 };
 // Files are shared between modes only after the visitor chooses to transfer them.
 const collectionDraft = {file: null, title: '', origin: ''};
@@ -106,10 +107,24 @@ function goHomeMode(mode) {
   if (location.hash === target) mode === 'editor' ? standaloneEditor() : home();
   else location.hash = target;
 }
+function setProjectMode(mode) {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (mode === 'editor') params.set('mode', 'editor');
+  else params.delete('mode');
+  const hash = params.toString();
+  history.replaceState(null, '', location.pathname + location.search + (hash ? '#' + hash : ''));
+  navigateSection(mode === 'editor' ? 'editor' : 'materials');
+}
 function switchHomeMode(mode) {
   rememberCollectionDraft();
-  const current = $('#editor-root') || state.id && state.tab === 'editor' ? 'editor' : 'collection';
-  if (mode === current && !state.id) return;
+  if (state.id && state.data) {
+    if (schematicEditor.busy || busy) return toast('Дождитесь обработки схемы');
+    const current = state.tab === 'editor' ? 'editor' : 'collection';
+    if (mode !== current) setProjectMode(mode);
+    return;
+  }
+  const current = $('#editor-root') ? 'editor' : 'collection';
+  if (mode === current) return;
   suggestSchematicTransfer(mode, () => goHomeMode(mode));
 }
 document.addEventListener('click', ev => {
@@ -127,12 +142,13 @@ document.addEventListener('click', ev => {
   if (button.hasAttribute('data-editor-to-collection')) switchHomeMode('collection');
 });
 function disposeEditor() {
+  if (typeof disposePrefillGuide === 'function') disposePrefillGuide();
   if (schematicEditor.scene) schematicEditor.cameraPose = schematicEditor.scene.pose();
   schematicEditor.scene?.dispose();
   schematicEditor.scene = null;
 }
 function homeTools(active = 'collection') {
-  return `<nav class="home-tools" aria-label="Инструменты Litematica"><a href="./" data-home-mode="collection" class="${active === 'collection' ? 'active' : ''}" ${active === 'collection' ? 'aria-current="page"' : ''}>${uiIcon('users')} Сбор ресурсов</a><a href="#editor" data-home-mode="editor" class="${active === 'editor' ? 'active' : ''}" ${active === 'editor' ? 'aria-current="page"' : ''}>${uiIcon('layers')} <span>Редактор <span class="editor-mode-word">лайтматики</span></span> <small class="feature-new">NEW!</small></a></nav>`;
+  return `<nav class="home-tools" aria-label="Режим работы"><a id="mode-collection" href="./" data-home-mode="collection" class="${active === 'collection' ? 'active' : ''}" ${active === 'collection' ? 'aria-current="page"' : ''}>${uiIcon('users')} Сбор ресурсов</a><a id="mode-editor" href="#editor" data-home-mode="editor" class="${active === 'editor' ? 'active' : ''}" ${active === 'editor' ? 'aria-current="page"' : ''}>${uiIcon('layers')} <span>Редактор <span class="editor-mode-word">лайтматики</span></span> <small class="feature-new">NEW!</small></a></nav>`;
 }
 function standaloneEditor() {
   home();
@@ -145,7 +161,7 @@ function openSchematicEditor(rules = null) {
   if (rules) {
     schematicEditor.pendingRules = rules.map(r => ({source: r.source_block_id, target: r.target_block_id, quantity: r.quantity}));
   }
-  if (state.id && state.data) navigateSection('editor');
+  if (state.id && state.data) setProjectMode('editor');
   else if (location.hash === '#editor') standaloneEditor();
   else location.hash = 'editor';
 }
@@ -167,9 +183,9 @@ function renderEditor() {
   if (!root) return;
   const e = schematicEditor;
   if (e.pendingRules && e.original && !e.pendingFile) importCollectionRules();
-  root.innerHTML = `<div class="editor-workspace"><div class="editor-topline"><div><h2>Редактор лайтматики <span class="feature-new">NEW!</span></h2><p>${e.file ? esc(e.file.name) : 'Откройте .litematic, чтобы начать'}</p></div><label class="btn small editor-file-label">${uiIcon('upload')} ${e.file ? 'Открыть другой файл' : 'Выбрать файл'}<input type="file" id="editor-file" accept=".litematic" aria-label="Открыть файл .litematic"></label></div><div id="editor-error" class="error-inline" role="alert"></div><div id="editor-status" class="helper" role="status" aria-live="polite"></div>${!e.original ? `<label class="editor-drop" id="editor-drop" for="editor-file"><span>${uiIcon('file-box')}</span><h3>Перетащите вашу постройку сюда</h3><p>или выберите файл .litematic</p><small>До 40 МБ · без регистрации · исходный файл сохранится у вас</small></label>${state.id ? '<p class="notice">Выберите исходную схему этого сбора. Раньше файлы после подсчёта материалов не сохранялись.</p>' : ''}<div class="editor-feature-grid"><div>${uiIcon('move-3d')}<h3>Рассмотрите со всех сторон</h3><p>Вращение, масштаб, регионы и слои.</p></div><div>${uiIcon('arrow-left-right')}<h3>Подберите новые блоки</h3><p>Несколько замен с сохранением подходящих свойств.</p></div><div>${uiIcon('download')}<h3>Заберите готовую схему</h3><p>Скачайте .litematic и откройте в игре.</p></div></div>` : `<div class="editor-layout"><section class="editor-visual"><div class="editor-viewbar"><div class="status-switch" role="group" aria-label="Вариант схемы"><button data-editor-compare="after" aria-pressed="${!e.before}">После</button><button data-editor-compare="before" aria-pressed="${e.before}">Исходная</button></div><div class="actions"><button class="btn small icon-button" data-editor-view="iso" title="Изометрия" aria-label="Изометрический вид">${uiIcon('move-3d')}</button><button class="btn small" data-editor-view="top">Сверху</button><button class="btn small" data-editor-view="front">Спереди</button><button class="btn small icon-button" data-editor-fullscreen title="На весь экран" aria-label="Развернуть 3D на весь экран">${uiIcon('maximize-2')}</button></div></div><div class="editor-canvas" id="editor-canvas"><div class="editor-canvas-loading">Открываем 3D…</div></div><div class="editor-view-controls"><label>Регион<select id="editor-view-region"><option value="-1">Все регионы</option>${e.original.regions.map((r, i) => `<option value="${i}" ${i === e.filterRegion ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label><label class="editor-layer-label">Слой Y <output id="editor-layer-value">${e.layer === Infinity ? 'Все' : e.layer}</output><input id="editor-layer" type="range" min="${e.original.bounds.min[1]}" max="${e.original.bounds.max[1] - 1}" value="${e.layer === Infinity ? e.original.bounds.max[1] - 1 : e.layer}" aria-label="Показать слои до выбранной высоты"></label><label class="check"><input id="editor-region-boxes" type="checkbox" ${e.showBoxes ? 'checked' : ''}>Границы</label></div><div class="editor-caption"><span id="editor-render-count"></span><span>ЛКМ / касание — вращать · ПКМ — двигать · колесо / щипок — масштаб</span></div><div id="editor-picked" class="editor-picked">Нажмите на блок, чтобы посмотреть его свойства и координаты.</div><div id="editor-model-note" class="helper"></div></section><aside class="editor-inspector"><div class="editor-inspector-tabs" role="tablist" aria-label="Панели редактора"><button data-editor-panel="replace" role="tab" id="editor-tab-replace" aria-controls="editor-panel-replace" aria-selected="true">Замены</button><button data-editor-panel="metadata" role="tab" id="editor-tab-metadata" aria-controls="editor-panel-metadata" aria-selected="false" tabindex="-1">Данные</button><button data-editor-panel="palette" role="tab" id="editor-tab-palette" aria-controls="editor-panel-palette" aria-selected="false" tabindex="-1">Палитра</button></div><section id="editor-panel-replace" role="tabpanel" aria-labelledby="editor-tab-replace"><div class="editor-panel-head"><h3>Новые материалы</h3><span class="badge" id="editor-rule-count">${e.rules.length} / 64</span></div><p class="helper">Все правила применяются одновременно к исходному файлу.</p><div id="editor-rules"></div><button class="btn small" data-editor-add>${uiIcon('plus')} Добавить замену</button><div class="field editor-scope"><label for="editor-scope">Область замены</label><select id="editor-scope"><option value="">Вся схема</option>${e.original.regions.map(r => `<option value="${esc(r.name)}" ${r.name === e.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></div><label class="check"><input id="editor-preserve" type="checkbox" ${e.preserve ? 'checked' : ''}>Сохранять совместимые свойства</label><p class="helper">Направление, ось, половина блока и другие допустимые для нового блока свойства. Данные блок-сущностей на заменённых позициях удаляются.</p><p class="helper">Каталог Java 26.1. Версия Minecraft в файле сохраняется; выбирайте блоки, доступные в вашей игре.</p><div class="editor-rule-actions"><button class="btn" data-editor-reset>Сбросить</button><button class="btn primary" data-editor-preview>${uiIcon('circle-check')} Проверить в 3D</button></div><div id="editor-change-summary" aria-live="polite"></div></section><section id="editor-panel-metadata" role="tabpanel" aria-labelledby="editor-tab-metadata" hidden><h3>О схеме</h3><div class="field"><label for="editor-name">Название</label><input id="editor-name" maxlength="160" value="${esc(e.metadata.Name || '')}"></div><div class="field"><label for="editor-author">Автор</label><input id="editor-author" maxlength="160" value="${esc(e.metadata.Author || '')}"></div><div class="field"><label for="editor-description">Описание</label><textarea id="editor-description" rows="3" maxlength="4000">${esc(e.metadata.Description || '')}</textarea></div><div id="editor-facts"></div><details class="editor-region-details"><summary>Регионы · ${e.original.regions.length}</summary>${e.original.regions.map(r => `<article><b>${esc(r.name)}</b><small>Размер ${r.size.map(Math.abs).join(' × ')} · ${fmt(r.blocks)} блоков</small><code>Позиция: ${r.position.join(', ')}</code><small>${r.entities} сущностей · ${r.tile_entities} блок-сущностей</small></article>`).join('')}</details></section><section id="editor-panel-palette" role="tabpanel" aria-labelledby="editor-tab-palette" hidden><h3>Блоки схемы</h3><label class="visually-hidden" for="editor-palette-search">Найти блок</label><input id="editor-palette-search" type="search" placeholder="Название или ID блока…"><button class="btn small editor-show-all" data-editor-isolate="">Показать все блоки</button><div id="editor-palette-list"></div></section></aside></div><div class="editor-exportbar"><div><b id="editor-ready-label">${e.dirty ? 'Есть непроверенные изменения' : 'Схема готова'}</b><small>Скачивается отдельный файл. ${state.id ? 'Список ресурсов сбора меняется через «Замены блоков».' : 'Загруженный файл не сохраняется на сервере.'}</small></div><button class="btn" data-editor-to-collection>${uiIcon('users')} В сбор ресурсов</button><button class="btn primary" data-editor-download>${uiIcon('download')} Скачать .litematic</button></div>`}</div>`;
+  root.innerHTML = `<div class="editor-workspace"><div class="editor-topline"><div><h2>Редактор лайтматики <span class="feature-new">NEW!</span></h2><p>${e.file ? esc(e.file.name) : state.id && state.data?.project?.has_schematic ? 'Загружаем сохранённую схему…' : state.id ? 'Загрузите схему этого сбора' : 'Откройте .litematic, чтобы начать'}</p></div><label class="btn small editor-file-label">${uiIcon('upload')} ${e.file ? 'Открыть другой файл' : 'Выбрать файл'}<input type="file" id="editor-file" accept=".litematic" aria-label="Открыть файл .litematic"></label></div><div id="editor-error" class="error-inline" role="alert"></div><div id="editor-status" class="helper" role="status" aria-live="polite"></div>${!e.original ? `<label class="editor-drop" id="editor-drop" for="editor-file"><span>${uiIcon('file-box')}</span><h3>Перетащите вашу постройку сюда</h3><p>или выберите файл .litematic</p><small>До 40 МБ · ${state.id ? 'исходная схема прикрепится к этому сбору' : 'обработка проходит в памяти браузера и сервера'}</small></label>${state.id && !state.data?.project?.has_schematic ? '<p class="notice">В старом сборе схема не сохранена. Загрузите исходный .litematic: он будет прикреплён к сбору и позволит извлечь контейнеры и NBT-данные.</p>' : ''}<div class="editor-feature-grid"><div>${uiIcon('move-3d')}<h3>Рассмотрите со всех сторон</h3><p>Вращение, масштаб, регионы и слои.</p></div><div>${uiIcon('arrow-left-right')}<h3>Подберите новые блоки</h3><p>Несколько замен с сохранением подходящих свойств.</p></div><div>${uiIcon('download')}<h3>Заберите готовую схему</h3><p>Скачайте .litematic и откройте в игре.</p></div></div>` : `<div class="editor-layout"><section class="editor-visual"><div class="editor-viewbar"><div class="status-switch" role="group" aria-label="Вариант схемы"><button data-editor-compare="after" aria-pressed="${!e.before}">После</button><button data-editor-compare="before" aria-pressed="${e.before}">Исходная</button></div><div class="actions"><button class="btn small icon-button" data-editor-view="iso" title="Изометрия" aria-label="Изометрический вид">${uiIcon('move-3d')}</button><button class="btn small" data-editor-view="top">Сверху</button><button class="btn small" data-editor-view="front">Спереди</button><button class="btn small icon-button" data-editor-fullscreen title="На весь экран" aria-label="Развернуть 3D на весь экран">${uiIcon('maximize-2')}</button></div></div><div class="editor-canvas" id="editor-canvas"><div class="editor-canvas-loading">Открываем 3D…</div></div><div class="editor-view-controls"><label>Регион<select id="editor-view-region"><option value="-1">Все регионы</option>${e.original.regions.map((r, i) => `<option value="${i}" ${i === e.filterRegion ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label><label class="editor-layer-label">Слой Y <output id="editor-layer-value">${e.layer === Infinity ? 'Все' : e.layer}</output><input id="editor-layer" type="range" min="${e.original.bounds.min[1]}" max="${e.original.bounds.max[1] - 1}" value="${e.layer === Infinity ? e.original.bounds.max[1] - 1 : e.layer}" aria-label="Показать слои до выбранной высоты"></label><label class="check"><input id="editor-region-boxes" type="checkbox" ${e.showBoxes ? 'checked' : ''}>Границы</label></div><div class="editor-caption"><span id="editor-render-count"></span><span>ЛКМ / касание — вращать · ПКМ — двигать · колесо / щипок — масштаб</span></div><div id="editor-picked" class="editor-picked">Нажмите на блок, чтобы посмотреть его свойства и координаты.</div><div id="editor-model-note" class="helper"></div></section><aside class="editor-inspector"><div class="editor-inspector-tabs" role="tablist" aria-label="Панели редактора"><button data-editor-panel="replace" role="tab" id="editor-tab-replace" aria-controls="editor-panel-replace" aria-selected="true">Замены</button><button data-editor-panel="metadata" role="tab" id="editor-tab-metadata" aria-controls="editor-panel-metadata" aria-selected="false" tabindex="-1">Данные</button><button data-editor-panel="containers" role="tab" id="editor-tab-containers" aria-controls="editor-panel-containers" aria-selected="false" tabindex="-1">Контейнеры</button><button data-editor-panel="nbt" role="tab" id="editor-tab-nbt" aria-controls="editor-panel-nbt" aria-selected="false" tabindex="-1">Все NBT</button><button data-editor-panel="palette" role="tab" id="editor-tab-palette" aria-controls="editor-panel-palette" aria-selected="false" tabindex="-1">Палитра</button></div><section id="editor-panel-replace" role="tabpanel" aria-labelledby="editor-tab-replace"><div class="editor-panel-head"><h3>Новые материалы</h3><span class="badge" id="editor-rule-count">${e.rules.length} / 64</span></div><p class="helper">Все правила применяются одновременно к исходному файлу.</p><div id="editor-rules"></div><button class="btn small" data-editor-add>${uiIcon('plus')} Добавить замену блоков в схеме</button>${state.id ? `<button class="btn small editor-collection-replace" data-editor-collection-replace ${state.data?.project?.is_closed ? 'disabled' : ''}>${uiIcon('arrow-left-right')} Применить правила к списку ресурсов</button>` : ''}<div class="field editor-scope"><label for="editor-scope">Область замены</label><select id="editor-scope"><option value="">Вся схема</option>${e.original.regions.map(r => `<option value="${esc(r.name)}" ${r.name === e.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></div><label class="check"><input id="editor-preserve" type="checkbox" ${e.preserve ? 'checked' : ''}>Сохранять совместимые свойства</label><p class="helper">Направление, ось, половина блока и другие допустимые для нового блока свойства. Данные блок-сущностей на заменённых позициях удаляются.</p><p class="helper">Каталог Java 26.1. Версия Minecraft в файле сохраняется; выбирайте блоки, доступные в вашей игре.</p><div class="editor-rule-actions"><button class="btn" data-editor-reset>Сбросить</button><button class="btn primary" data-editor-preview>${uiIcon('circle-check')} Проверить в 3D</button></div><div id="editor-change-summary" aria-live="polite"></div></section><section id="editor-panel-metadata" role="tabpanel" aria-labelledby="editor-tab-metadata" hidden><h3>О схеме</h3><div class="field"><label for="editor-name">Название</label><input id="editor-name" maxlength="160" value="${esc(e.metadata.Name || '')}"></div><div class="field"><label for="editor-author">Автор</label><input id="editor-author" maxlength="160" value="${esc(e.metadata.Author || '')}"></div><div class="field"><label for="editor-description">Описание</label><textarea id="editor-description" rows="3" maxlength="4000">${esc(e.metadata.Description || '')}</textarea></div><div id="editor-facts"></div><details class="editor-region-details"><summary>Регионы · ${e.original.regions.length}</summary>${e.original.regions.map(r => `<article><b>${esc(r.name)}</b><small>Размер ${r.size.map(Math.abs).join(' × ')} · ${fmt(r.blocks)} блоков</small><code>Позиция: ${r.position.join(', ')}</code><small>${r.entities} сущностей · ${r.tile_entities} блок-сущностей</small></article>`).join('')}</details></section><section id="editor-panel-containers" role="tabpanel" aria-labelledby="editor-tab-containers" hidden><h3>Инвентари контейнеров</h3><p class="helper">Слоты, предметы и сохранённые данные из блок-сущностей схемы.</p>${state.id ? `<button class="btn small" data-open-prefill-guide>${uiIcon("move-3d")} Заполнение на 3D-схеме</button>` : ""}<div id="editor-containers"></div></section><section id="editor-panel-nbt" role="tabpanel" aria-labelledby="editor-tab-nbt" hidden><h3>Извлечённые данные NBT</h3><p class="helper">Выберите раздел, чтобы просмотреть данные, и скачайте полный JSON для дальнейшего анализа.</p><div id="editor-nbt"></div></section><section id="editor-panel-palette" role="tabpanel" aria-labelledby="editor-tab-palette" hidden><h3>Блоки схемы</h3><label class="visually-hidden" for="editor-palette-search">Найти блок</label><input id="editor-palette-search" type="search" placeholder="Название или ID блока…"><button class="btn small editor-show-all" data-editor-isolate="">Показать все блоки</button><div id="editor-palette-list"></div></section></aside></div><div class="editor-exportbar"><div><b id="editor-ready-label">${e.dirty ? 'Есть непроверенные изменения' : 'Схема готова'}</b><small>Скачивается отдельный .litematic. ${state.id ? 'Исходная схема остаётся доступна по ссылке на сбор.' : 'Исходный файл остаётся на вашем устройстве.'}</small></div><button class="btn" data-editor-to-collection>${uiIcon('users')} В сбор ресурсов</button><button class="btn primary" data-editor-download>${uiIcon('download')} Скачать .litematic</button></div>`}</div>`;
   if (e.original) {
-    renderEditorRules(); renderEditorFacts(); renderEditorPalette();
+    renderEditorRules(); renderEditorFacts(); renderEditorPalette(); renderEditorContainers(); renderEditorNbt();
     fillEditorCatalog(); mountEditorScene();
   }
   const drop = $('#editor-drop');
@@ -331,7 +347,8 @@ function renderEditorFacts() {
   if (!root || !d) return;
   const date = value => value ? new Date(value).toLocaleString('ru-RU') : 'Не указано';
   const version = d.minecraft_version;
-  root.innerHTML = `<dl class="editor-facts">${[['Размер', d.bounds.max.map((v, i) => v - d.bounds.min[i]).join(' × ')], ['Блоков без воздуха', fmt(d.blocks)], ['Объём', fmt(d.volume) + ' ячеек'], ['Регионов', d.regions.length], ['Состояний в палитре', d.palette.length], ['Формат Litematica', d.format_version], ['Minecraft', (version ? 'Java ' + version + ' · ' : '') + 'DataVersion ' + d.data_version], ['Создано', date(d.created)], ['Изменено', date(d.modified)]].map(([k,v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`;
+  const ticks = (d.pending_ticks || []).reduce((n, r) => n + r.block + r.fluid, 0);
+  root.innerHTML = `<dl class="editor-facts">${[['Размер', d.bounds.max.map((v, i) => v - d.bounds.min[i]).join(' × ')], ['Блоков без воздуха', fmt(d.blocks)], ['Объём', fmt(d.volume) + ' ячеек'], ['Регионов', d.regions.length], ['Состояний в палитре', d.palette.length], ['Контейнеров', fmt((d.containers || []).length)], ['Блок-сущностей', fmt((d.block_entities || []).length)], ['Сущностей', fmt((d.entities || []).length)], ['Отложенных тиков', fmt(ticks)], ['Формат Litematica', d.format_version], ['Minecraft', (version ? 'Java ' + version + ' · ' : '') + 'DataVersion ' + d.data_version], ['Создано', date(d.created)], ['Изменено', date(d.modified)]].map(([k,v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`;
 }
 function renderEditorPalette() {
   const e = schematicEditor, d = e.before ? e.original : e.preview;
@@ -339,6 +356,89 @@ function renderEditorPalette() {
   if (!root || !d) return;
   const q = ($('#editor-palette-search')?.value || '').trim().toLowerCase();
   root.innerHTML = d.materials.filter(m => !q || (m.id + m.label).toLowerCase().includes(q)).map(m => `<button class="editor-palette-item ${e.material === m.id ? 'selected' : ''}" data-editor-isolate="${esc(m.id)}">${editorBlockIcon(m.id,28)}<span><b>${esc(m.label)}</b><small>${esc(m.id)}</small></span><strong>${fmt(m.count)}</strong></button>`).join('') || '<p class="helper">Ничего не найдено</p>';
+}
+function renderEditorContainers() {
+  const e = schematicEditor, d = e.before ? e.original : e.preview;
+  const root = $('#editor-containers');
+  if (!root || !d) return;
+  const containers = d.containers || [];
+  root.innerHTML = containers.map(container => {
+    const pos = (container.position || []).join(', ');
+    const items = (container.items || []).map(item => {
+      const extra = Object.keys(item.nbt || {}).length
+        ? `<details class="editor-nbt-details"><summary>Дополнительные NBT-поля</summary><pre>${esc(JSON.stringify(item.nbt, null, 2))}</pre></details>`
+        : '';
+      return `<article class="editor-container-item"><b>${esc(item.label)}</b><span>${fmt(item.count)} шт. · слот ${item.slot}</span>${extra}</article>`;
+    }).join('');
+    return `<details class="editor-container-entry"><summary><b>${esc(container.label)}</b><span>${esc(container.region)} · ${pos} · ${esc(container.id)} · ${fmt((container.items || []).length)} слотов</span></summary><div class="editor-container-items">${items || '<p class="helper">Сохранённых предметов в контейнере нет.</p>'}<details class="editor-nbt-details"><summary>Все поля блок-сущности</summary><pre>${esc(JSON.stringify(container.nbt, null, 2))}</pre></details></div></details>`;
+  }).join('') || '<p class="helper">Блок-сущностей с предметными слотами в схеме не найдено.</p>';
+}
+function editorNbtSections() {
+  const e = schematicEditor, d = e.before ? e.original : e.preview;
+  if (!d) return {};
+  return {
+    'Корневые теги': d.root_fields || {},
+    'Метаданные Litematica': d.metadata_fields || d.metadata || {},
+    'Версии и геометрия': {format_version: d.format_version, data_version: d.data_version, minecraft_version: d.minecraft_version,
+      bounds: d.bounds, volume: d.volume, blocks: d.blocks, surface_blocks: d.surface_blocks, sampled: d.sampled, surface_only: d.surface_only},
+    'Сводка регионов': d.regions || [],
+    'Дополнительные поля регионов': d.region_fields || [],
+    'Палитра блоков и состояния': d.palette || [],
+    'Количество материалов': d.materials || [],
+    'Блок-сущности': d.block_entities || [],
+    'Инвентари контейнеров': d.containers || [],
+    'Сущности': d.entities || [],
+    'Отложенные тики': d.pending_ticks || [],
+    'Результат замен': d.changes || [],
+  };
+}
+function renderEditorNbt() {
+  const root = $('#editor-nbt');
+  if (!root) return;
+  const sections = editorNbtSections();
+  root.innerHTML = `<div class="editor-nbt-controls"><label for="editor-nbt-source">Раздел данных</label><select id="editor-nbt-source">${Object.entries(sections).map(([name, value]) => `<option value="${esc(name)}">${esc(name)} · ${fmt(Array.isArray(value) ? value.length : Object.keys(value).length)}</option>`).join('')}</select><button class="btn small" data-editor-download-nbt>${uiIcon('download')} Скачать полный JSON</button></div><pre id="editor-nbt-preview" class="editor-nbt-preview"></pre>`;
+  renderEditorNbtValue();
+}
+function renderEditorNbtValue() {
+  const node = $('#editor-nbt-preview');
+  if (!node) return;
+  const sections = editorNbtSections();
+  const selected = $('#editor-nbt-source')?.value || Object.keys(sections)[0];
+  node.textContent = JSON.stringify(sections[selected] ?? {}, null, 2);
+}
+function downloadEditorNbt() {
+  const e = schematicEditor;
+  const contents = JSON.stringify({source: e.file?.name || '', view: e.before ? 'original' : 'preview', data: editorNbtSections()}, null, 2);
+  const url = URL.createObjectURL(new Blob([contents], {type: 'application/json;charset=utf-8'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = (e.file?.name || 'schematic').replace(/\.litematic$/i, '') + '-nbt.json';
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+async function applyEditorRulesToCollection() {
+  if (!state.id || !state.data) return toast('Откройте сбор, чтобы обновить его список ресурсов');
+  if (state.data.project.is_closed) return toast('Сбор закрыт: список ресурсов нельзя менять');
+  const e = schematicEditor;
+  if (!e.rules.length) return editorError('Добавьте хотя бы одну замену блоков в схеме');
+  const rules = [];
+  for (const rule of e.rules) {
+    const material = state.data.materials.find(item => item.block_id === rule.source);
+    if (!material) return editorError(`Блок ${rule.source} не найден в списке ресурсов этого сбора`);
+    if (!rule.target) return editorError(`Выберите блок для правила «${editorBlockLabel(rule.source)}»`);
+    const remaining = Math.max(0, material.required - material.delivered);
+    const quantity = rule.quantity == null ? remaining : Math.min(rule.quantity, remaining);
+    if (quantity > 0) rules.push({source_id: material.id, target_block_id: rule.target, quantity});
+  }
+  if (!rules.length) return editorError('По этим правилам не осталось ресурсов для замены');
+  await replacements(rules[0].source_id);
+  if (!replacementDraft) return;
+  replacementDraft.rules = rules;
+  replacementDraft.scope = 'remaining';
+  replacementDraft.active = 0;
+  replacementDraft.plan = null;
+  replacementDraft.error = '';
+  renderReplacementEdit();
 }
 async function mountEditorScene() {
   disposeEditor();
@@ -348,7 +448,7 @@ async function mountEditorScene() {
   if (!d) return;
   const current = ++mountEditorScene.version;
   try {
-    const { mountSchematic } = await import('./schematic3d.js?v=8');
+    const { mountSchematic } = await import('./schematic3d.js?v=11');
     if (current !== mountEditorScene.version || !container.isConnected) return;
     container.innerHTML = '';
     const mountedScene = await mountSchematic(container, d, {
@@ -390,21 +490,81 @@ async function editorRequest(action, file, options) {
   }
   return action === 'export' ? res.blob() : res.json();
 }
-async function loadEditorFile(file, preservePending = true, origin = null) {
+async function loadProjectSchematic() {
+  const e = schematicEditor;
+  if (!state.id || !state.data || state.tab !== 'editor') return;
+  const projectId = state.id;
+  if (e.projectId === projectId && (e.original || !state.data.project.has_schematic)) return;
+  if (e.loadingProject === projectId || e.busy) return;
+  if (e.projectId !== projectId) {
+    e.request++;
+    disposeEditor();
+    Object.assign(e, {file: null, fileOrigin: null, original: null, preview: null, rules: [], metadata: {}, region: '',
+      projectId, sourcePersisted: false, pendingRules: null, dirty: false, before: false, filterRegion: -1,
+      layer: Infinity, material: '', cameraPose: null, showBoxes: false});
+  }
+  if (!state.data.project.has_schematic) {
+    e.projectId = projectId;
+    return;
+  }
+  e.loadingProject = projectId;
+  e.busy = true;
+  setEditorBusy('Загружаем сохранённую .litematic этого сбора…');
+  try {
+    const response = await fetch('./api/schematic-source?project=' + encodeURIComponent(projectId), {
+      headers: {'X-Collection-Key': state.key || ''},
+    });
+    if (state.id !== projectId) return;
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      if (response.status === 404) state.data.project.has_schematic = false;
+      throw new Error(result.error || 'Не удалось открыть исходную схему');
+    }
+    const blob = await response.blob();
+    if (state.id !== projectId) return;
+    const file = new File([blob], state.data.project.filename || 'schematic.litematic', {type: 'application/octet-stream'});
+    e.loadingProject = null;
+    e.busy = false;
+    await loadEditorFile(file, false, 'project:' + projectId, true);
+  } catch (err) {
+    if (state.id === projectId) editorError(err.message);
+  } finally {
+    if (e.loadingProject === projectId) e.loadingProject = null;
+    e.busy = false;
+    setEditorBusy();
+  }
+}
+async function loadEditorFile(file, preservePending = true, origin = null, persisted = false) {
   const e = schematicEditor;
   if (e.busy) return;
   editorError();
   if (!file.name.toLowerCase().endsWith('.litematic') || file.size > 40 * 1024 * 1024) return editorError('Выберите .litematic размером до 40 МБ');
+  const projectId = state.id || null;
   e.busy = true; setEditorBusy('Читаем блоки, регионы и метаданные…');
   const request = ++e.request;
   try {
     const d = await editorRequest('preview', file, {});
-    if (request !== e.request) return;
-    Object.assign(e, {file, fileOrigin: origin || transferFileId(file), original: d, preview: d, metadata: {...d.metadata}, rules: [], region: '', before: false, dirty: false, filterRegion: -1, layer: Infinity, material: ''});
+    if (request !== e.request || (projectId && state.id !== projectId)) return;
+    Object.assign(e, {file, fileOrigin: origin || transferFileId(file), original: d, preview: d, metadata: {...d.metadata}, rules: [], region: '', before: false, dirty: false, filterRegion: -1, layer: Infinity, material: '', projectId, sourcePersisted: persisted || !!state.data?.project?.has_schematic});
     if (preservePending) importCollectionRules();
     e.busy = false;
     disposeEditor(); e.cameraPose = null; e.showBoxes = false;
     if ($('#editor-root') || state.tab === 'editor') renderEditor();
+    if (projectId && state.id === projectId && !persisted && !state.data?.project?.has_schematic) {
+      try {
+        const form = new FormData();
+        form.append('project_id', projectId);
+        form.append('file', file, file.name);
+        await api('schematic-source', form);
+        if (state.id === projectId) {
+          e.sourcePersisted = true;
+          await poll(true);
+          toast('Исходная схема прикреплена. Контейнеры и данные NBT добавлены в сбор.');
+        }
+      } catch (err) {
+        if (state.id === projectId) editorError('Схема открыта в редакторе, но не прикреплена к сбору: ' + err.message);
+      }
+    }
   } catch (err) { editorError(err.message); }
   finally { e.busy = false; setEditorBusy(); }
 }
@@ -418,7 +578,7 @@ async function checkEditor() {
     const summary = $('#editor-change-summary');
     if (summary) summary.innerHTML = d.changes.length ? `<div class="notice editor-checked">${uiIcon('circle-check')} Заменено ${fmt(d.changes.reduce((n, r) => n + r.changed, 0))} блоков. Можно скачать файл.</div>` : '<p class="helper">Метаданные проверены. Можно скачать файл.</p>';
     document.querySelectorAll('[data-editor-compare]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.editorCompare === 'after')));
-    renderEditorFacts(); renderEditorPalette(); await mountEditorScene();
+    renderEditorFacts(); renderEditorPalette(); renderEditorContainers(); renderEditorNbt(); await mountEditorScene();
   } catch (err) { editorError(err.message); }
   finally { e.busy = false; setEditorBusy(); }
 }
@@ -449,6 +609,7 @@ document.addEventListener('change', ev => {
   if (el.id === 'editor-preserve') { e.preserve = el.checked; editorDirty(); }
   if (el.id === 'editor-view-region') { e.filterRegion = Number(el.value); e.scene?.update({region: e.filterRegion}); }
   if (el.id === 'editor-region-boxes') { e.showBoxes = el.checked; e.scene?.boxes(el.checked); }
+  if (el.id === 'editor-nbt-source') renderEditorNbtValue();
 });
 document.addEventListener('input', ev => {
   const el = ev.target, e = schematicEditor;
@@ -463,13 +624,17 @@ document.addEventListener('input', ev => {
     e.scene?.update({layer: e.layer});
   }
   if (el.id === 'editor-palette-search') renderEditorPalette();
+  if (el.id === 'editor-nbt-source') renderEditorNbtValue();
 });
 document.addEventListener('click', async ev => {
   const b = ev.target.closest('button'); if (!b || b.disabled) return;
   const e = schematicEditor;
   if (b.dataset.do === 'schematic-editor') return openSchematicEditor();
+  if (b.hasAttribute('data-editor-open-saved-schematic')) return openSchematicEditor();
   if (b.hasAttribute('data-editor-from-replacements')) return openSchematicEditor(replacementDraft?.plan?.rules || null);
   if (b.hasAttribute('data-editor-download')) return downloadEditor();
+  if (b.hasAttribute('data-editor-download-nbt')) return downloadEditorNbt();
+  if (b.hasAttribute('data-editor-collection-replace')) return applyEditorRulesToCollection();
   if (b.hasAttribute('data-editor-preview')) return checkEditor();
   if (b.hasAttribute('data-editor-add')) {
     if (e.rules.length >= 64) return editorError('Допускается до 64 замен');
@@ -486,7 +651,7 @@ document.addEventListener('click', async ev => {
   if (b.dataset.editorCompare) {
     e.before = b.dataset.editorCompare === 'before';
     document.querySelectorAll('[data-editor-compare]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
-    renderEditorFacts(); renderEditorPalette(); await mountEditorScene();
+    renderEditorFacts(); renderEditorPalette(); renderEditorContainers(); renderEditorNbt(); await mountEditorScene();
   }
   if (b.dataset.editorView) e.scene?.view(b.dataset.editorView);
   if (b.hasAttribute('data-editor-fullscreen')) {
@@ -495,7 +660,7 @@ document.addEventListener('click', async ev => {
   if (b.dataset.editorIsolate !== undefined) { e.material = b.dataset.editorIsolate; e.scene?.update({material: e.material}); renderEditorPalette(); }
   if (b.dataset.editorPanel) {
     document.querySelectorAll('[data-editor-panel]').forEach(x => { x.setAttribute('aria-selected', String(x === b)); x.tabIndex = x === b ? 0 : -1; });
-    for (const id of ['replace','metadata','palette']) $('#editor-panel-' + id).hidden = id !== b.dataset.editorPanel;
+    for (const id of ['replace','metadata','containers','nbt','palette']) $('#editor-panel-' + id).hidden = id !== b.dataset.editorPanel;
   }
 });
 document.addEventListener('keydown', ev => {
