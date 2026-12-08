@@ -9,7 +9,7 @@
 [![CI](https://github.com/ari3lYT/litematic-planner/actions/workflows/ci.yml/badge.svg)](https://github.com/ari3lYT/litematic-planner/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-87bfa3)](LICENSE)
 
-[Быстрый старт](#быстрый-старт) · [Архитектура](docs/architecture.ru.md) · [Разработка](docs/development.ru.md)
+[Открыть «Склад»](https://d2omg.ru/l/) · [Быстрый старт](#быстрый-старт) · [Архитектура](docs/architecture.ru.md) · [Разработка](docs/development.ru.md)
 
 ## Скриншоты
 

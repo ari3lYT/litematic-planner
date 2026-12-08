@@ -9,7 +9,7 @@ A self-hosted web workspace for editing `.litematic` schematics and coordinating
 [![CI](https://github.com/ari3lYT/litematic-planner/actions/workflows/ci.yml/badge.svg)](https://github.com/ari3lYT/litematic-planner/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-87bfa3)](LICENSE)
 
-[Quick start](#quick-start) · [Architecture](docs/architecture.md) · [Development](docs/development.md)
+[Open Litematic Planner](https://d2omg.ru/l/) · [Quick start](#quick-start) · [Architecture](docs/architecture.md) · [Development](docs/development.md)
 
 
 ## See it
